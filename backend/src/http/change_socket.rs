@@ -24,7 +24,7 @@ use super::{HttpState, trace};
 use crate::store::changes::ChangeCursor;
 
 /// Commits closer together than this arrive as one message.
-const COALESCE: Duration = Duration::from_millis(50);
+pub(super) const COALESCE: Duration = Duration::from_millis(50);
 /// Browsers answer a ping with a pong, so a silent peer is a dead one.
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(50);

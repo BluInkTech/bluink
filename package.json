@@ -1,6 +1,6 @@
 {
   "name": "bluink-public-build",
-  "version": "26.12.4-alpha",
+  "version": "26.12.5-alpha",
   "private": true,
   "type": "module",
   "workspaces": [

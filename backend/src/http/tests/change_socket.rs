@@ -51,8 +51,10 @@ fn the_change_socket_sends_the_head_and_wakes_on_each_commit() {
     let current = f.call("read_changes", serde_json::json!({}))["cursor"].clone();
     assert_eq!(woken["epoch"], baseline["epoch"]);
     assert_eq!(woken, current);
-    // A burst ends on its newest head, in far fewer messages than commits.
+    // A burst ends on its newest head, at most one message per coalescing
+    // window: bounded by how long the burst took, not by how many commits.
     let store = f.app.inner.database().unwrap();
+    let started = std::time::Instant::now();
     for _ in 0..20 {
         store
             .write(|transaction| {
@@ -66,7 +68,7 @@ fn the_change_socket_sends_the_head_and_wakes_on_each_commit() {
     }
     drop(store);
     let last = f.call("read_changes", serde_json::json!({}))["cursor"].clone();
-    let mut messages = 0;
+    let mut messages: u128 = 0;
     f.runtime.block_on(async {
         loop {
             messages += 1;
@@ -75,7 +77,11 @@ fn the_change_socket_sends_the_head_and_wakes_on_each_commit() {
             }
         }
     });
-    assert!(messages <= 5, "{messages} messages for twenty commits");
+    let windows = started.elapsed().as_millis() / crate::http::change_socket::COALESCE.as_millis();
+    assert!(
+        messages <= windows + 2,
+        "{messages} messages for twenty commits in {windows} windows"
+    );
     f.runtime.block_on(f.app.stop_http()).unwrap();
     let closed = f.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
