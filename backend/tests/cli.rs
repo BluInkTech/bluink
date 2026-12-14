@@ -481,7 +481,13 @@ fn a_hand_copied_project_is_not_registered_beside_the_original() {
     let listed = json(root, home, &["projects", "list", "--json"]);
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["name"], "novel");
-    assert_eq!(listed[0]["path"], path(&copy));
+    // The relinked path is resolved: macOS's temporary folder is a symlink.
+    assert_eq!(
+        Path::new(listed[0]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        copy.canonicalize().unwrap()
+    );
     assert_eq!(succeed(root, home, &["notes"]).trim(), "No notes yet.");
 }
 

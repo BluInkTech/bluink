@@ -1,13 +1,13 @@
 {
   "format": "bluink.release-input",
   "formatVersion": 1,
-  "version": "26.12.3-alpha",
+  "version": "26.12.4-alpha",
   "publicRepository": "https://github.com/BluInkTech/bluink",
   "frontend": {
     "name": "@bluink/web",
-    "version": "26.12.1",
-    "integrity": "sha512-vcwJYvA/CuqPSVKN2xKoIsqN9Z2eY4cJVdZ0E5nvtDmzCryg1uvswflSRRFZ7Tq/Ggp+VWGHeu2sR2OpJe4eaA==",
-    "sha256": "3248d907a9e9e4c72354159b1dcaf1cd480972cf27bc79d79d06920ea851550a"
+    "version": "26.12.2",
+    "integrity": "sha512-XQcpRyHvqk9TNgPGgJIoCKtzePWUcoWErroMhQB1Tyr33/fsKoNzzLH0NfdPPK3H/ITEulaXkzS/OiovD78MvQ==",
+    "sha256": "0d66220a41e99959783e6fefc65e63b9cfff848f795f26e283caecd84205e1e6"
   },
   "dependencies": [
     {
