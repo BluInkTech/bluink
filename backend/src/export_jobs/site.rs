@@ -218,7 +218,7 @@ pub(crate) fn render_publication_site(
     stage: &mut SiteStage,
 ) -> Result<(), String> {
     if !matches!(plan.format, PublicationFormat::Site) {
-        return Err("A site renderer needs a site Publication plan.".to_owned());
+        return Err("A site renderer needs a site publication plan.".to_owned());
     }
     assert_plan_fresh(root, plan)?;
     let captured = SitePlan {
@@ -328,7 +328,7 @@ pub(crate) fn render_publication_site(
                 } else {
                     "page"
                 },
-                page: serde_json::json!({"title":page.title,"route":page.route,"publishedOn":page.published_on,"tags":page.tags}),
+                page: serde_json::json!({"title":page.title,"route":page.route,"publishedOn":page.published_on,"tags":page.tags.iter().filter_map(|id| plan.tag(id)).map(|tag| &tag.name).collect::<Vec<_>>()}),
             },
         )?;
         stage.write_page(&page_file(plan, &page.id), html)?;
@@ -456,12 +456,15 @@ fn render_listing(
                     .as_deref()
                     .ok_or("Archive collection has no listing address.")?;
                 body.push_str("<ul class=\"publication-card-tags\">");
-                for tag in &page.tags {
+                for tag in page.tags.iter().filter_map(|id| plan.tag(id)) {
                     write!(
                         body,
                         "<li><a href=\"{}\">{}</a></li>",
-                        relative_href(&listing.route, &format!("{slug}/tag/{tag}/index.html")),
-                        escape_html(tag)
+                        relative_href(
+                            &listing.route,
+                            &format!("{slug}/tag/{}/index.html", tag.slug)
+                        ),
+                        escape_html(&tag.name)
                     )
                     .expect("writing to a String cannot fail");
                 }
@@ -541,7 +544,7 @@ fn listing_context(
             .get(id.as_str())
             .ok_or("Listing source was not captured.")?;
         let tags = if collection.archives {
-            page.tags.iter().map(|tag| serde_json::json!({"name":tag,"href":relative_href(&listing.route, &format!("{}/tag/{tag}/index.html", collection.listing_slug.as_deref().unwrap_or("")))})).collect::<Vec<_>>()
+            page.tags.iter().filter_map(|id| plan.tag(id)).map(|tag| serde_json::json!({"name":tag.name,"href":relative_href(&listing.route, &format!("{}/tag/{}/index.html", collection.listing_slug.as_deref().unwrap_or(""), tag.slug))})).collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -623,14 +626,9 @@ fn render_feed(
             .published_on
             .as_deref()
             .ok_or("Feed page needs a publication date.")?;
-        let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .map_err(|error| error.to_string())?;
-        let timestamp = date
-            .and_hms_opt(0, 0, 0)
-            .ok_or("Invalid feed publication date.")?;
-        let pub_date =
-            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(timestamp, chrono::Utc)
-                .to_rfc2822();
+        let date =
+            jiff::civil::Date::strptime("%Y-%m-%d", date).map_err(|error| error.to_string())?;
+        let pub_date = date.strftime("%a, %-d %b %Y 00:00:00 +0000").to_string();
         let url = canonical_url(base, &page.route);
         write!(xml, "<item><title>{}</title><link>{}</link><guid isPermaLink=\"true\">{}</guid><pubDate>{}</pubDate><description>{}</description></item>",
             escape_xml(&page.title), escape_xml(&url), escape_xml(&url), escape_xml(&pub_date), escape_xml(summary)).expect("writing to a String cannot fail");
@@ -726,7 +724,7 @@ fn resolved_links(
                     .as_deref()
                     .ok_or("Anchor has no owner page.")?;
                 if plan.page(owner).is_none() {
-                    return Err(format!("Anchor page {owner} is outside this Publication."));
+                    return Err(format!("Anchor page {owner} is outside this publication."));
                 }
                 format!(
                     "{}{}",
@@ -995,6 +993,14 @@ mod tests {
         create_project_config(&root, config).unwrap();
         crate::domain::project::properties::initialize(&root).unwrap();
         let ids: Vec<_> = (0..4).map(|_| uuid::Uuid::now_v7().to_string()).collect();
+        let tag = uuid::Uuid::now_v7().to_string();
+        write_item_input(
+            &root,
+            json!({"id":tag,"meta":{"type":"tag"},"content":{"name":"Deep Sky"}}),
+            None,
+            "2026-09-28",
+        )
+        .unwrap();
         for (index, id) in ids.iter().take(3).enumerate() {
             let meta = if index == 0 {
                 json!({"type":"page","title":"Home","lang":"en"})
@@ -1003,13 +1009,13 @@ mod tests {
                     "summary":format!("Summary {index}"),"published_on":format!("2026-09-0{index}"),
                     "web_slug":format!("post-{index}")})
             };
-            write_item_input(&root, json!({"id":id,"meta":meta,"tags":if index == 0 {json!([])} else {json!(["astronomy"])},
+            write_item_input(&root, json!({"id":id,"meta":meta,"tags":if index == 0 {json!([])} else {json!([tag])},
                 "content":{"document": {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":format!("Body {index}")}]}]}}}), None, "2026-09-28").unwrap();
         }
         let collection_id = uuid::Uuid::now_v7().to_string();
         write_item_input(&root, json!({"id":ids[3],"meta":{"type":"publication","title":"Astronomy site"},
             "content":{"kind":"publication","selectedOutput":"site","rootPageId":ids[0],
-                "outline":[{"kind":"collection","id":collection_id,"title":"Articles","query":{"version":1,"clauses":[{"polarity":"required","predicate":{"kind":"tag","key":"astronomy"}}],"sort":[{"field":"published_on","direction":"desc"}]},
+                "outline":[{"kind":"collection","id":collection_id,"title":"Articles","query":{"version":1,"clauses":[{"polarity":"required","predicate":{"kind":"tag","id":tag}}],"sort":[{"field":"published_on","direction":"desc"}]},
                     "listingSlug":"blog","pageSize":1,"feed":true,"archives":true,"showPagesInNavigation":false}],
                 "selectionRules":[],"themeId":"classic","targets":{"pdf":{"profile":"default","outsideLinks":"error"},
                 "html":{"outsideLinks":"error"},"docx":{"outsideLinks":"error"},"epub":{"outsideLinks":"error"},
@@ -1027,13 +1033,19 @@ mod tests {
             "blog/page/2/index.html",
             "blog/archive/2026/index.html",
             "blog/archive/2026/09/index.html",
-            "blog/tag/astronomy/index.html",
+            "blog/tag/deep-sky/index.html",
             "blog/feed.xml",
             "sitemap.xml",
         ] {
             assert!(site.contains(route), "Missing {route}");
         }
+        // Tags show their names and are addressed by a slug of the name.
+        assert!(
+            site.read_text("blog/tag/deep-sky/index.html")
+                .contains("Articles · Deep Sky")
+        );
         let listing = site.read_text("blog/index.html");
+        assert!(listing.contains(">Deep Sky</a>"));
         assert!(listing.contains("Post 2"));
         assert!(listing.contains("post-2&#x2f;index.html"));
         assert!(listing.contains("Summary 2"));

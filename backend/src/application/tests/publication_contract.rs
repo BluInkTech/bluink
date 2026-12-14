@@ -120,14 +120,19 @@ fn query_collections_are_deterministic_and_stale_membership_cannot_render() {
     let app = project.application();
     app.initialize_sync().unwrap();
     let root = page(&app, "Overview", &[]);
-    let stars = page(&app, "Stars", &["astronomy"]);
-    let planets = page(&app, "Planets", &["astronomy"]);
+    let astronomy = write(
+        &app,
+        json!({"meta": {"type": "tag"}, "content": {"name": "Astronomy"}}),
+    );
+    let astronomy = id(&astronomy).to_owned();
+    let stars = page(&app, "Stars", &[&astronomy]);
+    let planets = page(&app, "Planets", &[&astronomy]);
     let publication = write(
         &app,
         json!({"meta": {"type": "publication", "title": "Guide"},
         "content": content(&root, "documentation", json!([
             {"kind": "collection", "id": "00000000-0000-7000-8000-000000000711",
-                "title": "Topics", "query": criteria([field("tag", "astronomy")])}
+                "title": "Topics", "query": criteria([field("tag", &astronomy)])}
         ]))}),
     );
     let plan =
@@ -147,7 +152,7 @@ fn query_collections_are_deterministic_and_stale_membership_cannot_render() {
         vec![id(&root), id(&planets), id(&stars)]
     );
 
-    let moon = page(&app, "Moon", &["astronomy"]);
+    let moon = page(&app, "Moon", &[&astronomy]);
     let output = app.root.join("stale-collection.pdf");
     let error =
         export_jobs::render_publication(&app.root, &plan, &output, None, &app.export_resources())
@@ -182,7 +187,7 @@ fn query_collections_are_deterministic_and_stale_membership_cannot_render() {
         json!({"meta": {"type": "publication", "title": "Empty guide"},
         "content": content(&root, "documentation", json!([
             {"kind": "collection", "id": "00000000-0000-7000-8000-000000000713", "title": "Missing topics",
-                "query": criteria([field("tag", "no_results_expected")]), "listingSlug": "topics"}
+                "query": criteria([field("tag", "01a0e2a0-0000-7000-8000-00000000dead")]), "listingSlug": "topics"}
         ]))}),
     );
     let blog_plan =
@@ -239,7 +244,13 @@ fn linked_plans_overlay_unreported_canonical_edges_and_terminate_cycles() {
             .collect::<Vec<_>>(),
         pages.iter().map(id).collect::<Vec<_>>()
     );
-    execute(&app, "delete_item", json!({"id":id(&pages[2])})).unwrap();
+    let third = execute(&app, "read_item", json!({"id":id(&pages[2])})).unwrap();
+    execute(
+        &app,
+        "update_item_meta",
+        json!({"id":third["id"],"version":third["version"],"meta":{"state":"archived"}}),
+    )
+    .unwrap();
     let issues = export_jobs::plan_linked_pages(
         &app.root,
         id(&pages[0]),
@@ -277,4 +288,75 @@ fn linked_plans_overlay_unreported_canonical_edges_and_terminate_cycles() {
     );
     app.stop_sync().unwrap();
     project.close().unwrap();
+}
+
+#[test]
+fn a_collection_follows_its_folder_as_the_folder_changes() {
+    let project = TestProject::new("publication-collection-folder");
+    let app = project.application();
+    app.initialize_sync().unwrap();
+    let root = page(&app, "Overview", &[]);
+    let tag = |name: &str| {
+        id(&write(
+            &app,
+            json!({"meta": {"type": "tag"}, "content": {"name": name}}),
+        ))
+        .to_owned()
+    };
+    let (astronomy, geology, favourite) = (tag("Astronomy"), tag("Geology"), tag("Favourite"));
+    let stars = page(&app, "Stars", &[&astronomy, &favourite]);
+    let planets = page(&app, "Planets", &[&astronomy]);
+    let rocks = page(&app, "Rocks", &[&geology, &favourite]);
+    let folder = execute(
+        &app,
+        "create_smart_folder",
+        json!({"title": "Science", "query": criteria([field("tag", &astronomy)])}),
+    )
+    .unwrap()["folder"]
+        .clone();
+    let collection = |own: crate::domain::project::query::QueryDocument| {
+        write(
+            &app,
+            json!({"meta": {"type": "publication", "title": "Guide"},
+            "content": content(&root, "documentation", json!([
+                {"kind": "collection", "id": "00000000-0000-7000-8000-000000000721",
+                    "title": "Topics", "folderId": folder["id"], "query": own}
+            ]))}),
+        )
+    };
+    let following = collection(criteria([]));
+    let narrowed = collection(criteria([field("tag", &favourite)]));
+    let pages_of = |publication: &Value| {
+        export_jobs::plan_publication(&app.root, id(publication), PublicationFormat::Pdf)
+            .map(|plan| plan.collections[0].page_ids.clone())
+    };
+    assert_eq!(
+        pages_of(&following).unwrap(),
+        vec![id(&planets), id(&stars)]
+    );
+    // Its own conditions narrow within the folder.
+    assert_eq!(pages_of(&narrowed).unwrap(), vec![id(&stars)]);
+
+    // Changing the folder's rules changes the collection with it.
+    let changed = execute(
+        &app,
+        "update_smart_folder",
+        json!({"id": folder["id"], "version": folder["version"],
+            "query": criteria([field("tag", &geology)])}),
+    )
+    .unwrap();
+    assert_eq!(pages_of(&following).unwrap(), vec![id(&rocks)]);
+
+    // An archived folder stops planning and says which collection to fix.
+    execute(
+        &app,
+        "archive_smart_folder",
+        json!({"id": folder["id"], "version": changed["version"]}),
+    )
+    .unwrap();
+    let error = pages_of(&following).unwrap_err().to_string();
+    assert!(
+        error.contains("The collection “Topics” draws on a folder that is archived or missing"),
+        "{error}"
+    );
 }

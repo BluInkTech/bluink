@@ -114,6 +114,6 @@ fn from_schema(fields: &structured_query::schema::QuerySchema) -> QueryCapabilit
         version: 1,
         fields: capabilities,
         text_modes: vec![TextMode::Terms, TextMode::Phrase],
-        states: vec![StatePredicate::Archived, StatePredicate::Pinned],
+        states: vec![StatePredicate::Archived],
     }
 }

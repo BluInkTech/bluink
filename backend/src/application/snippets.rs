@@ -12,7 +12,7 @@ use crate::domain::project::snippets as canonical;
 use canonical::{item_id, record};
 
 #[cfg(test)]
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 
 #[cfg(test)]
@@ -109,6 +109,21 @@ impl Application {
         reason = "The service consumes its decoded request or owned work at the application boundary."
     )]
     pub(crate) fn archive_snippet(&self, request: ArchiveSnippetRequest) -> Result<SnippetRecord> {
+        self.set_snippet_state(&request, "archived")
+    }
+    /// Brings an archived snippet back, as Undo does.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The service consumes its decoded request or owned work at the application boundary."
+    )]
+    pub(crate) fn restore_snippet(&self, request: ArchiveSnippetRequest) -> Result<SnippetRecord> {
+        self.set_snippet_state(&request, "active")
+    }
+    fn set_snippet_state(
+        &self,
+        request: &ArchiveSnippetRequest,
+        state: &str,
+    ) -> Result<SnippetRecord> {
         let _operation = self.begin_operation()?;
         canonical::validate_snippet_id(&request.id).map_err(invalid_request)?;
         let id = canonical::item_id(&request.id).map_err(invalid_request)?;
@@ -116,7 +131,7 @@ impl Application {
             self.database()?.as_ref(),
             &id,
             Some(&request.revision),
-            serde_json::Map::from_iter([("state".to_owned(), serde_json::json!("archived"))]),
+            serde_json::Map::from_iter([("state".to_owned(), serde_json::json!(state))]),
             true,
         )?;
         let record = canonical::record(&item).map_err(internal_message)?;
@@ -163,7 +178,7 @@ pub(crate) fn archive_snippet(
         crate::store::Store::shared(root)?.as_ref(),
         &id,
         Some(expected_revision),
-        &Utc::now().date_naive().to_string(),
+        &crate::time::utc_date(Timestamp::now()).to_string(),
         |_| Ok(json!({"id":id,"meta":{"state":"archived"}})),
     )?;
     record(&result["item"]).map_err(MutationError::internal)

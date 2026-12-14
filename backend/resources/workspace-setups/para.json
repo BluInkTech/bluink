@@ -1,5 +1,5 @@
 {
-	"format": "bluink.workspace-setup",
+	"format": "bluink.setup",
 	"version": 1,
 	"name": "PARA",
 	"summary": "Projects, Areas, Resources and an Archive, for a second brain.",
@@ -333,9 +333,9 @@
 			}
 		}
 	],
-	"workspace": {
-		"title": "Second brain",
-		"summary": "Projects, areas, resources and an archive.",
+	"folder": {
+		"title": "PARA",
+		"summary": "Projects, areas, resources and the archive.",
 		"icon": {
 			"kind": "symbol",
 			"name": "folder-simple"
@@ -351,24 +351,6 @@
 				{
 					"polarity": "required",
 					"predicate": {
-						"kind": "field",
-						"field": "type",
-						"operator": "match",
-						"value": "page"
-					}
-				},
-				{
-					"polarity": "required",
-					"predicate": {
-						"kind": "field",
-						"field": "state",
-						"operator": "match",
-						"value": "active"
-					}
-				},
-				{
-					"polarity": "required",
-					"predicate": {
 						"kind": "has",
 						"field": "para"
 					}
@@ -381,25 +363,20 @@
 				}
 			]
 		},
+		"template": "project"
+	},
+	"dashboard": {
+		"description": "Projects, areas, resources and an archive.",
 		"widgets": [
 			{
 				"title": "How it works",
-				"home": {
-					"span": 12,
-					"height": "compact"
-				},
 				"config": {
 					"kind": "introduction",
-					"title": "",
 					"description": "Sort notes by how soon you will act on them. Projects have an outcome, a date and tasks; areas are standards you keep; resources are things you may want later. Each project and resource names its area. Archive a project when it is finished."
 				}
 			},
 			{
 				"title": "Start",
-				"home": {
-					"span": 8,
-					"height": "compact"
-				},
 				"config": {
 					"kind": "create_buttons",
 					"templateIds": [
@@ -411,398 +388,319 @@
 			},
 			{
 				"title": "Active projects",
-				"home": {
-					"span": 4,
-					"height": "compact"
-				},
 				"config": {
-					"kind": "count",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "project"
-								}
-							},
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "project_status",
-									"operator": "match",
-									"value": "active"
-								}
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Count",
+							"kind": "count",
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "para",
+											"operator": "match",
+											"value": "project"
+										}
+									},
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "project_status",
+											"operator": "match",
+											"value": "active"
+										}
+									}
+								],
+								"sort": []
 							}
-						],
-						"sort": []
-					}
+						}
+					]
 				}
 			},
 			{
 				"title": "Projects",
-				"home": {
-					"span": 12,
-					"height": "regular"
-				},
 				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "project"
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "By status",
+							"kind": "board",
+							"board": {
+								"groupBy": "meta.project_status",
+								"columns": [
+									{
+										"id": "active"
+									},
+									{
+										"id": "on_hold"
+									},
+									{
+										"id": "done"
+									}
+								]
+							},
+							"cards": {
+								"version": 1,
+								"media": {
+									"position": "none",
+									"height": 176,
+									"fit": "cover"
+								},
+								"titleLines": 2,
+								"header": {
+									"start": {
+										"field": "meta.due_date",
+										"show": "text"
+									}
+								},
+								"body": [
+									{
+										"start": {
+											"field": "summary",
+											"show": "text",
+											"lines": 2
+										}
+									}
+								],
+								"footer": {
+									"start": {
+										"field": "meta.in_area",
+										"show": "text"
+									},
+									"end": {
+										"field": "task_progress",
+										"show": "text"
+									}
 								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "kanban",
-					"kanban": {
-						"groupBy": "meta.project_status",
-						"columns": [
-							{
-								"id": "active"
 							},
-							{
-								"id": "on_hold"
-							},
-							{
-								"id": "done"
-							}
-						]
-					},
-					"cards": {
-						"version": 1,
-						"media": {
-							"position": "none",
-							"height": 176,
-							"fit": "cover"
-						},
-						"titleLines": 2,
-						"header": {
-							"start": {
-								"field": "meta.due_date",
-								"show": "text"
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "para",
+											"operator": "match",
+											"value": "project"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
 							}
 						},
-						"body": [
-							{
-								"start": {
-									"field": "summary",
-									"show": "text",
-									"lines": 2
-								}
-							}
-						],
-						"footer": {
-							"start": {
-								"field": "meta.in_area",
-								"show": "text"
+						{
+							"title": "Stalled",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									}
+								]
 							},
-							"end": {
-								"field": "task_progress",
-								"show": "text"
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "para",
+											"operator": "match",
+											"value": "project"
+										}
+									},
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "project_status",
+											"operator": "match",
+											"value": "active"
+										}
+									},
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "open_tasks",
+											"operator": "match",
+											"value": "0"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
 							}
 						}
-					}
+					]
 				}
 			},
 			{
 				"title": "Areas",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
 				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "area"
-								}
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Areas",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									}
+								]
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "para",
+											"operator": "match",
+											"value": "area"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
 							}
-						],
-						"sort": []
-					},
-					"mode": "list"
+						}
+					]
 				}
 			},
 			{
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
+				"allNotes": true,
 				"config": {
 					"kind": "tasks",
-					"status": "open",
-					"count": 8
+					"count": 8,
+					"tabs": [
+						{
+							"title": "Open",
+							"status": "open",
+							"kind": "list"
+						}
+					]
 				}
 			},
 			{
 				"title": "Weekly review",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
 				"config": {
-					"kind": "review",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "project"
-								}
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Due a review",
+							"kind": "list",
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "para",
+											"operator": "match",
+											"value": "project"
+										}
+									},
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "project_status",
+											"operator": "match",
+											"value": "active"
+										}
+									},
+									{
+										"polarity": "excluded",
+										"predicate": {
+											"kind": "field",
+											"field": "reviewed",
+											"operator": "gte",
+											"value": "last_7d"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "reviewed",
+										"direction": "asc"
+									}
+								]
 							},
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "project_status",
-									"operator": "match",
-									"value": "active"
-								}
-							}
-						],
-						"sort": []
-					},
-					"field": "reviewed",
-					"days": 7
-				}
-			},
-			{
-				"title": "Stalled projects",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "project"
-								}
-							},
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "project_status",
-									"operator": "match",
-									"value": "active"
-								}
-							},
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "open_tasks",
-									"operator": "match",
-									"value": "0"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "list"
+							"reviewField": "reviewed"
+						}
+					]
 				}
 			},
 			{
 				"title": "Resources",
-				"home": {
-					"span": 12,
-					"height": "regular"
-				},
 				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "resource"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "table",
-					"table": {
-						"columns": [
-							{
-								"field": "title"
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Resources",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									},
+									{
+										"field": "in_area",
+										"label": "Area"
+									},
+									{
+										"field": "modified"
+									}
+								]
 							},
-							{
-								"field": "in_area",
-								"label": "Area"
-							},
-							{
-								"field": "modified"
-							}
-						]
-					}
-				}
-			},
-			{
-				"title": "Projects",
-				"topBar": true,
-				"home": {
-					"span": 12,
-					"height": "tall",
-					"hidden": true
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "project"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "kanban",
-					"kanban": {
-						"groupBy": "meta.project_status",
-						"columns": [
-							{
-								"id": "active"
-							},
-							{
-								"id": "on_hold"
-							},
-							{
-								"id": "done"
-							}
-						]
-					},
-					"cards": {
-						"version": 1,
-						"media": {
-							"position": "none",
-							"height": 176,
-							"fit": "cover"
-						},
-						"titleLines": 2,
-						"header": {
-							"start": {
-								"field": "meta.due_date",
-								"show": "text"
-							}
-						},
-						"body": [
-							{
-								"start": {
-									"field": "summary",
-									"show": "text",
-									"lines": 2
-								}
-							}
-						],
-						"footer": {
-							"start": {
-								"field": "meta.in_area",
-								"show": "text"
-							},
-							"end": {
-								"field": "task_progress",
-								"show": "text"
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "para",
+											"operator": "match",
+											"value": "resource"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
 							}
 						}
-					}
-				}
-			},
-			{
-				"title": "Resources",
-				"topBar": true,
-				"home": {
-					"span": 12,
-					"height": "tall",
-					"hidden": true
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "para",
-									"operator": "match",
-									"value": "resource"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "table",
-					"table": {
-						"columns": [
-							{
-								"field": "title"
-							},
-							{
-								"field": "in_area",
-								"label": "Area"
-							},
-							{
-								"field": "modified"
-							}
-						]
-					}
+					]
 				}
 			}
-		],
-		"templates": {
-			"offered": [
-				"project",
-				"area",
-				"resource"
-			],
-			"default": "project"
-		},
-		"calendar": {
-			"dateField": "meta.due_date"
-		}
+		]
 	}
 }

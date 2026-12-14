@@ -69,23 +69,32 @@ fn independent_sqlite_reader_sees_committed_facet_updates_immediately() {
     let app = project.application();
     app.initialize_sync().unwrap();
     let reader = crate::store::Store::open(&app.root).unwrap();
-    let owner=execute(&app,"create_item",json!({"meta":{"type":"page","title":"Owner"},"tags":["before"],"content":{"document":{"type":"doc","content":[{"type":"paragraph"}]}}})).unwrap();
+    let [before, after] = ["Before", "After"].map(|name| create_tag(&app, name));
+    let owner=execute(&app,"create_item",json!({"meta":{"type":"page","title":"Owner"},"tags":[before],"content":{"document":{"type":"doc","content":[{"type":"paragraph"}]}}})).unwrap();
     let facets = || {
         reader
-            .read(|tx| crate::store::query::facet_counts(tx, "tag", &[], Some("page")))
+            .read(|tx| {
+                crate::store::query::facet_counts(
+                    tx,
+                    crate::domain::project::types::FacetKind::Tag,
+                    &[],
+                    Some("page"),
+                    None,
+                )
+            })
             .unwrap()
             .into_iter()
             .map(|entry| (entry.tid, entry.count))
             .collect::<Vec<_>>()
     };
-    assert_eq!(facets(), vec![("before".to_owned(), 1)]);
+    assert_eq!(facets(), vec![(before, 1)]);
     execute(
         &app,
         "set_item_tags",
-        json!({"id":owner["id"],"version":owner["version"],"tags":["after"]}),
+        json!({"id":owner["id"],"tags":[after]}),
     )
     .unwrap();
-    assert_eq!(facets(), vec![("after".to_owned(), 1)]);
+    assert_eq!(facets(), vec![(after, 1)]);
     drop(reader);
     app.stop_sync().unwrap();
     project.close().unwrap();
@@ -114,28 +123,26 @@ fn catalogue_writes_share_validation_public_shapes_and_indexed_usage_guards() {
     .unwrap();
     assert_eq!(updated["options"], json!(["review", "draft", "ready"]));
     assert_invalid_catalogue_requests(&app);
-    for (kind, key) in [("tag", "batch/references"), ("label", "review_batch")] {
-        let facet = execute(&app, "create_facet", json!({"kind":kind, "key":key})).unwrap();
-        assert_eq!(
-            facet,
-            json!({"kind":kind, "key":key, "usageCount":0, "inferred":false})
-        );
-        assert!(matches!(
-            execute(&app, "create_facet", json!({"kind":kind, "key":key})),
-            Err(ApplicationError::InvalidRequest(_))
-        ));
-    }
-    execute(&app, "create_item", json!({"meta":{"type":"page", "title":"Catalogue usages", "review_stage":"ready"}, "tags":["batch/references"], "content":{"document": {"type":"doc", "content":[{"type":"paragraph", "attrs":{"labels":["review_batch"]}, "content":[{"type":"text", "text":"Usage fixture"}]}]}}})).unwrap();
+    let facet = execute(&app, "create_facet", json!({"key":"review_batch"})).unwrap();
+    assert_eq!(
+        facet,
+        json!({"key":"review_batch", "usageCount":0, "inferred":false})
+    );
+    assert!(matches!(
+        execute(&app, "create_facet", json!({"key":"review_batch"})),
+        Err(ApplicationError::InvalidRequest(_))
+    ));
+    let tag = execute(&app, "create_tag", json!({"name":"Batch references"})).unwrap();
+    assert_eq!(tag, json!({"id":tag["id"], "name":"Batch references"}));
+    // Names are unique among active tags, compared without case.
+    assert!(matches!(
+        execute(&app, "create_tag", json!({"name":"batch REFERENCES"})),
+        Err(ApplicationError::InvalidRequest(_))
+    ));
+    execute(&app, "create_item", json!({"meta":{"type":"page", "title":"Catalogue usages", "review_stage":"ready"}, "tags":[tag["id"]], "content":{"document": {"type":"doc", "content":[{"type":"paragraph", "attrs":{"labels":["review_batch"]}, "content":[{"type":"text", "text":"Usage fixture"}]}]}}})).unwrap();
     for (operation, body) in [
         ("remove_property", json!({"key":"review_stage"})),
-        (
-            "remove_facet",
-            json!({"kind":"tag", "key":"batch/references"}),
-        ),
-        (
-            "remove_facet",
-            json!({"kind":"label", "key":"review_batch"}),
-        ),
+        ("remove_tag", json!({"id":tag["id"]})),
     ] {
         assert!(matches!(
             execute(&app, operation, body),
@@ -152,9 +159,9 @@ fn catalogue_writes_share_validation_public_shapes_and_indexed_usage_guards() {
         execute(&app, "remove_property", json!({"key":"unused"})).unwrap(),
         json!({"removed":true})
     );
-    execute(&app, "create_facet", json!({"kind":"tag", "key":"unused"})).unwrap();
+    let unused = execute(&app, "create_tag", json!({"name":"Unused"})).unwrap();
     assert_eq!(
-        execute(&app, "remove_facet", json!({"kind":"tag", "key":"unused"})).unwrap(),
+        execute(&app, "remove_tag", json!({"id":unused["id"]})).unwrap(),
         json!({"removed":true})
     );
     app.stop_sync().unwrap();
@@ -185,9 +192,18 @@ fn assert_invalid_catalogue_requests(app: &Application) {
         ),
         ("remove_property", json!({"key":"missing"})),
         ("remove_property", json!({"key":"status"})),
-        ("create_facet", json!({"kind":"unknown", "key":"unused"})),
-        ("create_facet", json!({"kind":"label", "key":"Not valid"})),
-        ("remove_facet", json!({"kind":"tag", "key":"missing"})),
+        ("create_facet", json!({"key":"Not valid"})),
+        ("relabel_paragraphs", json!({"from":"missing"})),
+        ("create_tag", json!({"name":"  "})),
+        ("create_tag", json!({"name":"#tag"})),
+        (
+            "rename_tag",
+            json!({"id":"01a0e2a0-0000-7000-8000-00000000dead", "name":"Missing"}),
+        ),
+        (
+            "remove_tag",
+            json!({"id":"01a0e2a0-0000-7000-8000-00000000dead"}),
+        ),
     ] {
         assert!(
             matches!(
@@ -210,18 +226,25 @@ fn unused_declarations_can_be_removed_immediately() {
         json!({"key":"unused","valueType":"text"}),
     )
     .unwrap();
-    for kind in ["tag", "label"] {
-        execute(&app, "create_facet", json!({"kind":kind,"key":"unused"})).unwrap();
-        execute(&app, "remove_facet", json!({"kind":kind,"key":"unused"})).unwrap();
-        let facets = execute(&app, "list_facets", json!({"kind":kind})).unwrap();
-        assert!(
-            facets
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|facet| facet["key"] != "unused")
-        );
-    }
+    execute(&app, "create_facet", json!({"key":"unused"})).unwrap();
+    execute(&app, "relabel_paragraphs", json!({"from":"unused"})).unwrap();
+    let facets = execute(&app, "list_facets", json!({})).unwrap();
+    assert!(
+        facets
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|facet| facet["key"] != "unused")
+    );
+    let tag = create_tag(&app, "Unused");
+    execute(&app, "remove_tag", json!({"id":tag})).unwrap();
+    let tags = execute(&app, "list_tags", json!({})).unwrap();
+    assert!(
+        tags.as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["id"] != tag)
+    );
     execute(&app, "remove_property", json!({"key":"unused"})).unwrap();
     app.stop_sync().unwrap();
     project.close().unwrap();
@@ -238,19 +261,14 @@ fn templates_protect_what_they_use_without_counting_as_notes() {
         json!({"key":"reading_stage", "valueType":"select", "options":["to_read", "done"]}),
     )
     .unwrap();
-    execute(&app, "create_facet", json!({"kind":"tag", "key":"reading"})).unwrap();
-    execute(
-        &app,
-        "create_facet",
-        json!({"kind":"label", "key":"verdict"}),
-    )
-    .unwrap();
+    let reading = create_tag(&app, "Reading");
+    execute(&app, "create_facet", json!({"key":"verdict"})).unwrap();
     let template = execute(
         &app,
         "create_item",
         json!({
             "meta": {"type":"template", "title":"Book", "reading_stage":"to_read", "propertyKeys":["author"]},
-            "tags": ["reading"],
+            "tags": [reading],
             "content": {
                 "document": {"type":"doc", "content":[{"type":"paragraph", "attrs":{"labels":["verdict"]}, "content":[{"type":"text", "text":"My verdict"}]}]}
             }
@@ -261,8 +279,7 @@ fn templates_protect_what_they_use_without_counting_as_notes() {
     // A template's values, tags and labels are in use, though no note uses them.
     for (operation, body) in [
         ("remove_property", json!({"key":"reading_stage"})),
-        ("remove_facet", json!({"kind":"tag", "key":"reading"})),
-        ("remove_facet", json!({"kind":"label", "key":"verdict"})),
+        ("remove_tag", json!({"id":reading})),
     ] {
         assert!(
             matches!(
@@ -273,13 +290,14 @@ fn templates_protect_what_they_use_without_counting_as_notes() {
         );
     }
     // Counts are about notes, so the template is not one of the tag's uses.
-    let facets = execute(&app, "list_facets", json!({"kind":"tag"})).unwrap();
-    let reading = facets
+    let tags = execute(&app, "list_tags", json!({})).unwrap();
+    let reading = tags
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["key"] == "reading")
+        .find(|entry| entry["id"] == reading)
         .unwrap();
+    assert_eq!(reading["name"], "Reading");
     assert_eq!(reading["usageCount"], 0);
     // Note queries ask for pages, so templates never appear among notes.
     let notes = execute(

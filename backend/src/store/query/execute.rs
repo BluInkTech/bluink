@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
 
-use super::compile;
+use super::{compile, compile_filter};
 use crate::domain::project::query::QueryDocument;
 use crate::records::items::{PublicItem, QueryItemsResult, TaskCounts};
 use crate::store::Result;
@@ -9,42 +9,32 @@ use rusqlite::{Transaction, params_from_iter, types::Value};
 #[cfg(test)]
 use std::fmt::Write as _;
 
-pub(crate) struct SearchOptions<'a> {
+pub(crate) struct SearchOptions {
     pub(crate) content: bool,
     pub(crate) limit: u32,
     pub(crate) offset: u32,
-    pub(crate) pin_scope: Option<&'a str>,
-    pub(crate) prioritize_pins: bool,
-    pub(crate) timezone: chrono_tz::Tz,
+    pub(crate) timezone: jiff::tz::TimeZone,
 }
 
 pub(crate) fn search(
     tx: &Transaction<'_>,
     document: &QueryDocument,
-    options: &SearchOptions<'_>,
+    options: &SearchOptions,
 ) -> Result<QueryItemsResult> {
-    let query = compile(tx, document, options.pin_scope, options.timezone)?;
-    let mut parameters = query.parameters[..query.filter_parameters].to_vec();
-    let pinned = pin_expression(options, &mut parameters);
+    let query = compile(tx, document, options.timezone.clone())?;
+    let parameters = &query.parameters[..query.filter_parameters];
     let count_sql = format!(
-        "{}SELECT count(*),{} FROM item i INDEXED BY {} WHERE {}",
+        "{}SELECT count(*) FROM item i INDEXED BY {} WHERE {}",
         query.with(),
-        pinned
-            .as_ref()
-            .map_or_else(|| "0".into(), |pin| format!("coalesce(sum({pin}),0)")),
         query.index,
         query.filter
     );
-    let (count, pinned_count) =
-        tx.query_row(&count_sql, params_from_iter(parameters.iter()), |row| {
-            Ok((super::read_count(row, 0)?, super::read_count(row, 1)?))
+    let count = tx
+        .prepare_cached(&count_sql)?
+        .query_row(params_from_iter(parameters.iter()), |row| {
+            super::read_count(row, 0)
         })?;
     let mut parameters = query.parameters.clone();
-    let pinned = pin_expression(options, &mut parameters);
-    let mut order = query.ordering.clone();
-    if let Some(pin) = &pinned {
-        order.insert(0, format!("{pin} DESC"));
-    }
     parameters.push(Value::Integer(i64::from(options.limit)));
     let limit = parameters.len();
     parameters.push(Value::Integer(i64::from(options.offset)));
@@ -54,9 +44,9 @@ pub(crate) fn search(
         query.with(),
         query.from,
         query.filter,
-        order.join(",")
+        query.ordering.join(",")
     );
-    let mut statement = tx.prepare(&sql)?;
+    let mut statement = tx.prepare_cached(&sql)?;
     let ids = statement
         .query_map(params_from_iter(parameters.iter()), |row| {
             row.get::<_, String>(0)
@@ -69,22 +59,16 @@ pub(crate) fn search(
     } else {
         cards(tx, &ids)?
     };
-    Ok(QueryItemsResult {
-        items,
-        count,
-        pinned_count: pinned.map(|_| pinned_count),
-    })
+    Ok(QueryItemsResult { items, count })
 }
 
 /// Hydrate the selected page in one statement, preserving its original order.
-/// Tags are sorted by their portable keys. Pin membership affects ordering but
-/// is returned only by the full-item reads, as in the existing card contract.
-/// A page with tasks also carries how many it has and how many are open.
+/// Tags are their item IDs, sorted. A page with tasks also carries how many it has and how many are open.
 fn cards(tx: &Transaction<'_>, ids: &[String]) -> Result<Vec<PublicItem>> {
     let mut stmt = tx.prepare_cached(
         "SELECT i.uuid,i.revision,i.header_json->>'$.createdAt',i.header_json->>'$.modifiedAt',
             i.header_json->'$.meta',p.preview,p.preview_image,
-            (SELECT json_group_array(e.named_key ORDER BY e.named_key) FROM relation r
+            (SELECT json_group_array(e.uuid ORDER BY e.uuid) FROM relation r
              JOIN entity e ON e.id=r.target_id WHERE r.source_id=i.id AND r.kind='tag'),
             (SELECT count(*) FROM task_projection t JOIN item ti ON ti.id=t.item_id
              WHERE t.note_id=i.id AND ti.state='active'),
@@ -106,7 +90,6 @@ fn cards(tx: &Transaction<'_>, ids: &[String]) -> Result<Vec<PublicItem>> {
             meta: serde_json::from_str(&row.get::<_, String>(4)?)?,
             content: serde_json::Map::new(),
             tags: (!tags.is_empty()).then_some(tags),
-            pins: None,
             preview: preview.filter(|s| !s.is_empty()),
             preview_image: row.get(6)?,
             tasks: match row.get::<_, u32>(8)? {
@@ -126,17 +109,15 @@ fn cards(tx: &Transaction<'_>, ids: &[String]) -> Result<Vec<PublicItem>> {
 pub(crate) fn matching_ids(
     tx: &Transaction<'_>,
     document: &QueryDocument,
-    pin_scope: Option<&str>,
     candidates: Option<&[String]>,
-    timezone: chrono_tz::Tz,
+    timezone: jiff::tz::TimeZone,
 ) -> Result<Vec<String>> {
-    let mut query = compile(tx, document, pin_scope, timezone)?;
-    query.parameters.truncate(query.filter_parameters);
+    let mut query = compile_filter(tx, document, timezone, 0)?;
     if let Some(candidates) = candidates {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        // A single table-valued parameter also handles a full workspace without
+        // A single table-valued parameter also handles a whole folder without
         // crossing SQLite's host-parameter limit or interpolating identifiers.
         query
             .parameters
@@ -165,16 +146,14 @@ pub(crate) fn matching_ids(
 pub(crate) fn candidate_page_cards(
     tx: &Transaction<'_>,
     document: &QueryDocument,
-    pin_scope: Option<&str>,
     candidates: &[String],
     limit: u8,
-    timezone: chrono_tz::Tz,
+    timezone: jiff::tz::TimeZone,
 ) -> Result<Vec<PublicItem>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let mut query = compile(tx, document, pin_scope, timezone)?;
-    query.parameters.truncate(query.filter_parameters);
+    let mut query = compile_filter(tx, document, timezone, 0)?;
     query
         .parameters
         .push(Value::Text(serde_json::to_string(candidates)?));
@@ -195,21 +174,13 @@ pub(crate) fn candidate_page_cards(
     cards(tx, &ids)
 }
 
-fn pin_expression(options: &SearchOptions<'_>, parameters: &mut Vec<Value>) -> Option<String> {
-    options.pin_scope.filter(|_| options.prioritize_pins).map(|scope| {
-        parameters.push(Value::Text(scope.into()));
-        format!("EXISTS(SELECT 1 FROM relation pin JOIN entity scope ON scope.id=pin.target_id WHERE pin.source_id=i.id AND pin.kind='pin' AND scope.uuid=?{})", parameters.len())
-    })
-}
-
 /// Export discovery keeps explicit/relevance order without loading result cards.
 pub(crate) fn ordered_ids(
     tx: &Transaction<'_>,
     document: &QueryDocument,
-    pin_scope: Option<&str>,
-    timezone: chrono_tz::Tz,
+    timezone: jiff::tz::TimeZone,
 ) -> Result<Vec<String>> {
-    let query = compile(tx, document, pin_scope, timezone)?;
+    let query = compile(tx, document, timezone)?;
     let sql = format!(
         "{}SELECT i.uuid FROM {} WHERE {} ORDER BY {}",
         query.with(),

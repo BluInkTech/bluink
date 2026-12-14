@@ -29,7 +29,7 @@ fn entry_index(values: &[Value], id: &str) -> Result<usize, ResolveError> {
 }
 
 fn path_allowed(path: &[Segment]) -> Result<(), ResolveError> {
-    if !matches!(path.first(), Some(Segment::Field(key)) if matches!(key.as_str(), "meta" | "content" | "tags" | "pins"))
+    if !matches!(path.first(), Some(Segment::Field(key)) if matches!(key.as_str(), "meta" | "content"))
         || matches!(path, [Segment::Field(meta), Segment::Field(key), ..] if meta == "meta" && key == "type")
         || matches!(path, [Segment::Field(key)] if key == "meta")
         || path.iter().any(|part| {

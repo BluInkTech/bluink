@@ -16,8 +16,6 @@ const ENVELOPE: &[&str] = &[
     "createdAt",
     "modifiedAt",
     "meta",
-    "tags",
-    "pins",
     "content",
     "analytics",
 ];
@@ -199,7 +197,7 @@ mod tests {
     #[test]
     fn authored_blocks_are_single_lines_and_one_edit_changes_one_line() {
         let mut value = json!({
-            "format":"bluink.item", "id":"fixture", "tags":["history"],
+            "format":"bluink.item", "id":"fixture", "extension":["history"],
             "meta":{"type":"page","z":2,"a":1},
             "content":{"document":{"type":"doc","content":[
                 {"type":"paragraph","attrs":{"id":"first"},"content":[{"type":"text","text":"Line one\nquoted \"two\" \\ 😀"}]},
@@ -220,7 +218,7 @@ mod tests {
         assert!(blocks[0].contains("Line one\\nquoted \\\"two\\\" \\\\ 😀"));
         assert!(blocks[1].contains("Nested text"));
         assert!(blocks[1].contains("\"listItem\""));
-        assert!(encoded.contains("\"tags\": [\n    \"history\"\n  ]"));
+        assert!(encoded.contains("\"extension\": [\n    \"history\"\n  ]"));
         assert!(encoded.contains("\"meta\": {\n    \"a\": 1,"));
         assert!(!encoded.contains('\r'));
         value["content"]["document"]["content"][0]["content"][0]["text"] =

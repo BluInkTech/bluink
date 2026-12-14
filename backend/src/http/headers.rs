@@ -13,8 +13,12 @@ pub(super) async fn loopback(request: Request, next: Next) -> Response {
     let host = headers
         .get(header::HOST)
         .is_none_or(|value| value.to_str().is_ok_and(loopback_authority));
-    let safe = matches!(*request.method(), Method::GET | Method::HEAD);
-    // Browsers send Origin with every POST; other local clients may omit it.
+    // Browsers apply no CORS to a WebSocket, so its handshake GET is checked
+    // like a write.
+    let safe = matches!(*request.method(), Method::GET | Method::HEAD)
+        && !headers.contains_key(header::UPGRADE);
+    // Browsers send Origin with every POST and WebSocket handshake; other local
+    // clients may omit it.
     let origin = safe
         || headers.get(header::ORIGIN).is_none_or(|value| {
             value.to_str().is_ok_and(|origin| {

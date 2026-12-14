@@ -6,10 +6,12 @@ use crate::application::ApplicationOptions;
 use crate::host::session::ApplicationHandle;
 mod analytics;
 mod catalogue;
+mod change_socket;
 mod contract;
 mod diagnostics;
 mod exports;
 mod files;
+mod folder_notes;
 mod items;
 mod listener;
 mod queries;
@@ -18,7 +20,6 @@ mod snippets;
 mod structured_query;
 mod support;
 mod theme_previews;
-mod workspace_notes;
 
 #[test]
 fn http_status_is_classified_by_type_and_preserves_messages() {
@@ -97,7 +98,7 @@ fn paths_are_decoded_once_and_keep_literal_percent_and_question_marks() {
 fn blocking_admission_stays_owned_after_disconnect_and_stop_rejects_queued_work() {
     let folder = tempfile::tempdir().unwrap();
     let application = ApplicationHandle::new(ApplicationOptions {
-        workspace_template_path: concat!(
+        starter_path: concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/resources/workspace-starter.json"
         )
@@ -127,6 +128,7 @@ fn blocking_admission_stays_owned_after_disconnect_and_stop_rejects_queued_work(
         let state = HttpState {
             application: Arc::downgrade(&application.inner),
             work: Arc::new(Semaphore::new(1)),
+            closing: tokio::sync::watch::channel(false).1,
         };
         let (started, running) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();

@@ -18,9 +18,11 @@ fn structured_validation_identifies_bad_values_without_discarding_other_conditio
     let document: QueryDocument = serde_json::from_value(json!({
         "version":2,
         "clauses":[
-            {"polarity":"required","predicate":{"kind":"tag","key":"history"}},
+            {"polarity":"required","predicate":{"kind":"tag","id":"01a0e2a0-0000-7000-8000-000000007001"}},
             {"polarity":"excluded","predicate":{"kind":"field","field":"removed","operator":"match","value":"Mary"}},
-            {"polarity":"required","predicate":{"kind":"text","mode":"terms","value":"hello author:Mary"}}
+            {"polarity":"required","predicate":{"kind":"text","mode":"terms","value":"hello author:Mary"}},
+            {"polarity":"required","predicate":{"kind":"tag","id":"history"}},
+            {"polarity":"required","predicate":{"kind":"field","field":"tag","operator":"match","value":"history"}}
         ],
         "sort":[{"field":"title","direction":"asc"},{"field":"title","direction":"desc"}]
     })).unwrap();
@@ -32,9 +34,14 @@ fn structured_validation_identifies_bad_values_without_discarding_other_conditio
             .iter()
             .any(|e| e.path == "/clauses/2/predicate/value")
     );
+    // Tags are chosen by ID, never by name or key.
+    assert!(!errors.iter().any(|e| e.path.starts_with("/clauses/0/")));
+    for path in ["/clauses/3/predicate/value", "/clauses/4/predicate/value"] {
+        assert!(errors.iter().any(|e| e.path == path), "{path}");
+    }
     assert!(errors.iter().any(|e| e.path == "/sort/1/field"));
     assert!(errors.iter().all(|e| e.start.is_none() && e.end.is_none()));
-    assert_eq!(document.clauses.len(), 3);
+    assert_eq!(document.clauses.len(), 5);
 }
 
 #[test]
@@ -108,7 +115,11 @@ fn property_types_validate_scalar_values_without_coercing_them() {
 
 #[test]
 fn composition_preserves_saved_criteria_and_only_replaces_explicit_sorts() {
-    let base = criteria([field("type", "page"), tag("history")]).sorted([asc("title")]);
+    let base = criteria([
+        field("type", "page"),
+        tag("01a0e2a0-0000-7000-8000-000000007001"),
+    ])
+    .sorted([asc("title")]);
     let temporary = criteria([label("quote"), exclude(at_least("priority", "3"))]);
     let composed = base.compose(&temporary).unwrap();
     assert_eq!(

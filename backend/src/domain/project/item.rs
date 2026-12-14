@@ -3,7 +3,7 @@
 
 use super::identity::is_item_id;
 use crate::domain::document::validation::validate_canonical_document;
-use chrono::{DateTime, NaiveDate};
+use jiff::civil::Date;
 use serde::Deserialize as _;
 use serde_json::Value;
 #[cfg(test)]
@@ -61,10 +61,13 @@ pub(crate) fn validate_item(item: &Value, expected_id: &str) -> Result<(), Strin
     if kind == "goal" {
         validate_goal(&item["content"], expected_id)?;
     }
-    if kind == "workspace" {
-        crate::domain::project::workspace::validate_content(&item["content"])?;
+    if kind == "smart_folder" {
+        super::folders::validate_folder(item)?;
     }
-    if matches!(kind, "query" | "widget" | "goal")
+    if kind == "dashboard" {
+        super::dashboards::validate_dashboard(item)?;
+    }
+    if kind == "goal"
         && let Some(value) = content.get("query")
     {
         validate_query_value(value, expected_id)?;
@@ -73,8 +76,11 @@ pub(crate) fn validate_item(item: &Value, expected_id: &str) -> Result<(), Strin
         crate::domain::publication::validate_publication(&item["content"])?;
     }
     super::named_items::validate_identity(item, expected_id)?;
-    if matches!(kind, "tag" | "label") {
-        super::facets::validate_content(kind, content)?;
+    if kind == "label" {
+        super::facets::validate_content(content)?;
+    }
+    if kind == "tag" {
+        super::tags::validate_record(item, expected_id)?;
     }
     if kind == "property" {
         super::properties::validate_content(content)?;
@@ -86,9 +92,15 @@ pub(crate) fn validate_item(item: &Value, expected_id: &str) -> Result<(), Strin
 }
 
 pub(crate) fn validate_memberships(item: &Value) -> Result<(), String> {
-    validate_ids(item.get("pins"), "pins")?;
-    validate_tags(item.get("tags"))
+    if item.get("tags").is_some() {
+        return Err(TAGS_ARE_EDGES.to_owned());
+    }
+    Ok(())
 }
+
+/// Tags are edges beside an item, never a field of it.
+pub(crate) const TAGS_ARE_EDGES: &str =
+    "An item cannot hold its tags; they are edges set beside it.";
 
 pub(crate) fn validate_page_fields(content: &Value, id: &str) -> Result<(), String> {
     if let Some(key) = content.as_object().and_then(|fields| {
@@ -213,36 +225,6 @@ fn validate_appearance(meta: &serde_json::Map<String, Value>, id: &str) -> Resul
     Ok(())
 }
 
-fn validate_ids(value: Option<&Value>, field: &str) -> Result<(), String> {
-    if let Some(value) = value {
-        let values = value
-            .as_array()
-            .ok_or_else(|| format!("Item {field} must be an array of UUIDs."))?;
-        if !values
-            .iter()
-            .all(|value| value.as_str().is_some_and(is_item_id))
-        {
-            return Err(format!("Item {field} contains an invalid UUID."));
-        }
-    }
-    Ok(())
-}
-
-fn validate_tags(value: Option<&Value>) -> Result<(), String> {
-    if let Some(value) = value {
-        let values = value
-            .as_array()
-            .ok_or("Item tags must be an array of keys.")?;
-        if !values
-            .iter()
-            .all(|value| value.as_str().is_some_and(is_tag_key))
-        {
-            return Err("Item tags contain an invalid tag key.".to_owned());
-        }
-    }
-    Ok(())
-}
-
 fn validate_goal(content: &Value, id: &str) -> Result<(), String> {
     let _: super::types::WritingGoalContent = serde::Deserialize::deserialize(content)
         .map_err(|error| format!("Writing goal {id} has invalid configuration: {error}"))?;
@@ -252,14 +234,14 @@ fn validate_goal(content: &Value, id: &str) -> Result<(), String> {
         .unwrap_or("");
     let end = content.get("endDate").and_then(Value::as_str).unwrap_or("");
     let scope = content.get("scope").and_then(Value::as_str).unwrap_or("");
-    let start_date = NaiveDate::parse_from_str(start, "%Y-%m-%d").ok();
-    let end_date = NaiveDate::parse_from_str(end, "%Y-%m-%d").ok();
+    let start_date = Date::strptime("%Y-%m-%d", start).ok();
+    let end_date = Date::strptime("%Y-%m-%d", end).ok();
     let valid = content.get("kind").and_then(Value::as_str) == Some("writing_challenge")
-        && matches!(scope, "all_notes" | "view")
+        && matches!(scope, "all_notes" | "folder")
         && is_canonical_date(start)
         && is_canonical_date(end)
         && start_date.zip(end_date).is_some_and(|(start, end)| {
-            let days = (end - start).num_days();
+            let days = crate::time::epoch_days(end) - crate::time::epoch_days(start);
             (0..=365).contains(&days)
         })
         && content
@@ -269,9 +251,9 @@ fn validate_goal(content: &Value, id: &str) -> Result<(), String> {
             .get("totalWordTarget")
             .is_none_or(positive_safe_integer)
         && match scope {
-            "view" => {
+            "folder" => {
                 content
-                    .get("viewId")
+                    .get("folderId")
                     .and_then(Value::as_str)
                     .is_some_and(is_item_id)
                     && content.get("query").is_some_and(|query| {
@@ -281,7 +263,7 @@ fn validate_goal(content: &Value, id: &str) -> Result<(), String> {
                         .is_ok()
                     })
             }
-            "all_notes" => content.get("viewId").is_none() && content.get("query").is_none(),
+            "all_notes" => content.get("folderId").is_none() && content.get("query").is_none(),
             _ => false,
         };
     if valid {
@@ -346,7 +328,7 @@ pub(crate) fn is_canonical_date(value: &str) -> bool {
             .all(|index| bytes[*index].is_ascii_digit())
         && bytes[4] == b'-'
         && bytes[7] == b'-'
-        && NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
+        && Date::strptime("%Y-%m-%d", value).is_ok()
 }
 
 pub(crate) fn is_canonical_instant(value: &str) -> bool {
@@ -362,16 +344,7 @@ pub(crate) fn is_canonical_instant(value: &str) -> bool {
         && matches!(bytes.get(16), Some(b':'))
         && matches!(bytes.get(19), Some(b'.'))
         && matches!(bytes.get(23), Some(b'Z'))
-        && DateTime::parse_from_rfc3339(value).is_ok()
-}
-
-pub(crate) fn is_tag_key(value: &str) -> bool {
-    value.split('/').enumerate().all(|(index, segment)| {
-        super::properties::is_snake_case(segment)
-            || (index > 0
-                && (1..=4).contains(&segment.len())
-                && segment.bytes().all(|b| b.is_ascii_digit()))
-    })
+        && crate::time::parse_instant_millis(value).is_ok()
 }
 
 #[cfg(test)]
@@ -405,7 +378,6 @@ mod tests {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         original["customExtension"] = json!({"nested": [null, {"value": 42}]});
         original["meta"]["custom_property"] = json!({"text": "Preserve me", "unset": null});
-        original.as_object_mut().unwrap().remove("pins");
         validate_item(&original, ID).unwrap();
         let envelope = super::super::envelope::ItemEnvelope::read(&original, ID).unwrap();
         assert_eq!(envelope.kind, crate::domain::project::types::ItemType::Page);
@@ -583,9 +555,9 @@ mod tests {
                 .contains("timestamp")
         );
 
-        let mut invalid_tag = base.clone();
-        invalid_tag["tags"] = json!(["not A tag"]);
-        assert!(validate_item(&invalid_tag, ID).unwrap_err().contains("tag"));
+        let mut tagged = base.clone();
+        tagged["tags"] = json!(["01a0e2a0-0000-7000-8000-000000000004"]);
+        assert!(validate_item(&tagged, ID).unwrap_err().contains("edges"));
 
         let mut invalid_task = base.clone();
         invalid_task["tasks"] = json!([{

@@ -40,42 +40,25 @@ pub(crate) fn complete(
     accepted: &str,
     outcome: &Value,
 ) -> Result<()> {
-    for revision in [submission.base, accepted] {
-        require_revision(transaction, submission.item, revision)?;
-    }
+    require_current(transaction, submission.item, accepted)?;
     transaction.execute(
         "INSERT INTO submission(item_id,device_id,submission_uuid,request_hash,base_revision,accepted_revision,outcome_json,completed_ms)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![submission.item,submission.device,submission.id,submission.hash,submission.base,accepted,serde_json::to_string(outcome)?,chrono::Utc::now().timestamp_millis()],
+        params![submission.item,submission.device,submission.id,submission.hash,submission.base,accepted,serde_json::to_string(outcome)?,crate::time::epoch_millis(jiff::Timestamp::now())],
     )?;
     Ok(())
 }
 
-/// Pins can address a current revision or a retained one; SQL alone cannot express that union.
-pub(crate) fn pin(
-    transaction: &Transaction<'_>,
-    owner_kind: &str,
-    owner_id: &str,
-    item: i64,
-    revision: &str,
-    expires_ms: Option<i64>,
-) -> Result<()> {
-    require_revision(transaction, item, revision)?;
-    transaction.execute(
-        "INSERT INTO revision_pin(owner_kind,owner_id,item_id,revision_uuid,expires_ms) VALUES (?1,?2,?3,?4,?5)
-         ON CONFLICT(owner_kind,owner_id,item_id,revision_uuid) DO UPDATE SET expires_ms=excluded.expires_ms",
-        params![owner_kind,owner_id,item,revision,expires_ms],
-    )?;
-    Ok(())
-}
-
-fn require_revision(transaction: &Transaction<'_>, item: i64, revision: &str) -> Result<()> {
-    let found:bool=transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM item WHERE id=?1 AND revision=?2 UNION ALL SELECT 1 FROM revision WHERE item_id=?1 AND revision_uuid=?2)",params![item,revision],|row|row.get(0),
+/// The outcome names the revision the save produced, which is current here.
+fn require_current(transaction: &Transaction<'_>, item: i64, revision: &str) -> Result<()> {
+    let found: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item WHERE id=?1 AND revision=?2)",
+        params![item, revision],
+        |row| row.get(0),
     )?;
     if !found {
         return Err(Error::Invalid(
-            "The exact draft revision is no longer retained.".to_owned(),
+            "The accepted draft revision is not current.".to_owned(),
         ));
     }
     Ok(())

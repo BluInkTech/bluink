@@ -2,10 +2,10 @@
 // Copyright (c) 2023–2026 BluInk
 use super::*;
 
-fn application(root: &std::path::Path) -> Application {
+pub(super) fn application(root: &std::path::Path) -> Application {
     Application::new(crate::application::ApplicationOptions {
         project_root: root.join("project").to_string_lossy().into_owned(),
-        workspace_template_path: concat!(
+        starter_path: concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/resources/workspace-starter.json"
         )
@@ -26,8 +26,19 @@ fn create(app: &Application) -> Value {
     serde_json::to_value(app.create_item(request).unwrap()).unwrap()
 }
 
+/// What the editor holds at the page's revision; a stale save sends it.
+pub(super) fn base(page: &Value) -> Value {
+    let mut base = json!({"meta":page["meta"],"content":page["content"]});
+    for key in ["tags", "pins"] {
+        if page.get(key).is_some_and(|list| !list.is_null()) {
+            base[key] = page[key].clone();
+        }
+    }
+    base
+}
+
 fn draft(page: &Value) -> Value {
-    json!({"id":page["id"], "baseRevision":page["version"], "submissionId":uuid::Uuid::now_v7().to_string(), "device":"Test", "draft":{"kind":"replace","item":{"meta":page["meta"],"content":page["content"]}}})
+    json!({"id":page["id"], "baseRevision":page["version"], "submissionId":uuid::Uuid::now_v7().to_string(), "device":"Test", "base":base(page), "draft":{"kind":"replace","item":{"meta":page["meta"],"content":page["content"]}}})
 }
 
 fn save(app: &Application, request: &Value) -> Value {
@@ -47,7 +58,7 @@ fn patch_draft(page: &Value, index: usize, text: &str) -> Value {
         .iter()
         .map(|block| block["attrs"]["id"].clone())
         .collect();
-    json!({"id":page["id"],"baseRevision":page["version"],"submissionId":uuid::Uuid::now_v7().to_string(),"device":"Test",
+    json!({"id":page["id"],"baseRevision":page["version"],"submissionId":uuid::Uuid::now_v7().to_string(),"device":"Test","base":base(page),
         "draft":{"kind":"documentPatch","meta":page["meta"],"content":{},"document":{"order":order,"blocks":{id:block}}}})
 }
 
@@ -161,7 +172,6 @@ fn overlapping_drafts_open_one_decision_and_resolution_preserves_other_paragraph
             id: id.clone(),
             expected: stale,
             selection: Selection::Both,
-            device: "Test".into()
         }),
         Err(super::super::error::ApplicationError::StaleDecision(_))
     ));
@@ -170,7 +180,6 @@ fn overlapping_drafts_open_one_decision_and_resolution_preserves_other_paragraph
             id,
             expected: preview.expected,
             selection: Selection::Both,
-            device: "Test".into(),
         })
         .unwrap();
     let item = serde_json::to_value(&resolved.items[0]).unwrap();
@@ -179,12 +188,14 @@ fn overlapping_drafts_open_one_decision_and_resolution_preserves_other_paragraph
     assert_ne!(blocks[0]["attrs"]["id"], blocks[1]["attrs"]["id"]);
     assert_eq!(blocks[2]["content"][0]["text"], "Second");
     assert_eq!(export_warnings(&app, page["id"].as_str().unwrap()), []);
-    assert!(
-        app.list_decisions(DecisionsRequest { target_id: None })
-            .unwrap()
-            .decisions
-            .is_empty()
-    );
+    for target_id in [None, Some(page["id"].as_str().unwrap().to_owned())] {
+        assert!(
+            app.list_decisions(DecisionsRequest { target_id })
+                .unwrap()
+                .decisions
+                .is_empty()
+        );
+    }
     app.stop_sync().unwrap();
     drop(app);
     temp.close().unwrap();
@@ -212,6 +223,29 @@ fn unavailable_base_and_untrusted_identity_never_write() {
             .unwrap()
             .unwrap()["revision"],
         page["version"]
+    );
+    // After another save, the editor must prove its stale base: a forged or
+    // missing base is refused, and the later save stays.
+    save(&app, &patch_draft(&page, 1, "A later save"));
+    let mut forged = patch_draft(&page, 0, "Stale edit");
+    forged["base"]["content"]["document"]["content"][0]["content"][0]["text"] = json!("Forged");
+    let mut missing = patch_draft(&page, 0, "Stale edit");
+    missing.as_object_mut().unwrap().remove("base");
+    for request in [forged, missing] {
+        assert!(
+            app.merge_item_draft(serde_json::from_value(request).unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("base is unavailable")
+        );
+    }
+    let current =
+        crate::store::snapshots::read_project_item(&app.root, page["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        current["content"]["document"]["content"][1]["content"][0]["text"],
+        "A later save"
     );
     app.stop_sync().unwrap();
     drop(app);

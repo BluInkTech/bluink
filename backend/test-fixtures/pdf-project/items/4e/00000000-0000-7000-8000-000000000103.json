@@ -1,0 +1,65 @@
+{
+  "format": "bluink.item",
+  "formatVersion": 20,
+  "id": "00000000-0000-7000-8000-000000000103",
+  "revision": "00000000-0000-7000-8000-000000000123",
+  "createdAt": "2026-09-01T12:00:00.000Z",
+  "modifiedAt": "2026-09-01T12:00:00.000Z",
+  "meta": {
+    "state": "active",
+    "title": "Home",
+    "type": "dashboard"
+  },
+  "content": {
+    "folderId": "00000000-0000-7000-8000-000000000101",
+    "position": "r",
+    "widgets": [
+      {
+        "config": {
+          "kind": "continue_writing",
+          "noteId": null
+        },
+        "id": "00000000-0000-7000-8000-000000000111"
+      },
+      {
+        "config": {
+          "kind": "view",
+          "tabs": [
+            {
+              "id": "5da2b550-8370-51fc-aa0e-90ae491c128f",
+              "title": "Recent",
+              "kind": "cards",
+              "query": {
+                "version": 1,
+                "clauses": [],
+                "sort": [
+                  {
+                    "field": "modified",
+                    "direction": "desc"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "id": "00000000-0000-7000-8000-000000000112",
+        "title": "Recent notes"
+      },
+      {
+        "config": {
+          "kind": "links",
+          "links": []
+        },
+        "id": "00000000-0000-7000-8000-000000000113"
+      }
+    ]
+  },
+  "analytics": {
+    "analyzerVersion": 1,
+    "current": {
+      "contentHash": "811c9dc5",
+      "wordCount": 0
+    },
+    "timezone": "Europe/London"
+  }
+}

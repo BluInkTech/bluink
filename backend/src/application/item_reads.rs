@@ -11,16 +11,13 @@ use crate::store::reads;
     reason = "RPC dispatch takes ownership of each decoded request."
 )]
 impl Application {
-    pub(crate) fn resolve_workspace_notes(
-        &self,
-        request: ResolveWorkspaceNotesRequest,
-    ) -> Result<Vec<PublicItem>> {
+    pub(crate) fn resolve_notes(&self, request: ResolveNotesRequest) -> Result<Vec<PublicItem>> {
         let _operation = self.begin_operation()?;
         self.database()?
             .read(|tx| {
-                reads::items::resolve_workspace_notes(
+                reads::items::resolve_notes(
                     tx,
-                    &request.workspace_id,
+                    &request.query,
                     &request.ids,
                     request.limit.unwrap_or(50),
                     reads::timezone(tx)?,
@@ -39,7 +36,7 @@ impl Application {
     pub(crate) fn read_items(&self, request: ReadItemsRequest) -> Result<Vec<PublicItem>> {
         let _operation = self.begin_operation()?;
         self.database()?
-            .read(|tx| reads::items::read_items(tx, &request, reads::timezone(tx)?))
+            .read(|tx| reads::items::read_items(tx, &request))
             .map_err(Into::into)
     }
     pub(crate) fn query_items(&self, request: QueryItemsRequest) -> Result<QueryItemsResult> {

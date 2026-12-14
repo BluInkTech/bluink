@@ -8,17 +8,14 @@ use std::{
 };
 
 use super::{database, open};
+use crate::store::{
+    Store,
+    git::history::{self as projection, Commit, Name, Order, Projection},
+};
 use crate::versioning::{
     Result, failure, history,
-    model::{HistoryEntry, HistoryPage, HistoryRequest},
+    model::{CommitKind, HistoryEntry, HistoryPage, HistoryRequest, commit_device},
     repository,
-};
-use crate::{
-    domain::project::identity::ItemId,
-    store::{
-        Store,
-        git::history::{self as projection, Commit, Name, Order, Projection},
-    },
 };
 
 const PREFIX: &str = "refs/tags/bluink/versions/";
@@ -26,52 +23,41 @@ const PREFIX: &str = "refs/tags/bluink/versions/";
 #[cfg(test)]
 mod benchmark;
 
-fn owner(path: &Path) -> Result<Option<String>> {
-    let value = path
-        .to_str()
-        .ok_or_else(|| failure("History path is not UTF-8"))?
-        .replace('\\', "/");
-    super::validate_path(&value)?;
+/// The caller has already validated the portable path.
+pub(super) fn owner(value: &str) -> Option<&str> {
     let parts: Vec<_> = value.split('/').collect();
-    let id = match parts.as_slice() {
+    match parts.as_slice() {
         ["items", _, filename] => filename.strip_suffix(".json"),
         ["assets", _, id, _] => Some(*id),
         _ => None,
-    };
-    id.map(|id| {
-        ItemId::try_from(id)
-            .map(|id| id.as_str().to_owned())
-            .map_err(failure)
-    })
-    .transpose()
+    }
 }
 
-fn commit(repo: &Repository, oid: Oid) -> Result<Commit> {
-    let commit = repo.find_commit(oid)?;
-    let previous = if commit.parent_count() == 0 {
-        None
-    } else {
-        Some(commit.parent(0)?.tree()?)
-    };
-    let current = commit.tree()?;
-    let changes = repo.diff_tree_to_tree(previous.as_ref(), Some(&current), None)?;
-    let mut items = BTreeSet::new();
-    for delta in changes.deltas() {
-        for path in [delta.old_file().path(), delta.new_file().path()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(id) = owner(path)? {
-                items.insert(id);
-            }
-        }
-    }
+pub(super) fn commit_facts(commit: &git2::Commit<'_>, items: BTreeSet<String>) -> Result<Commit> {
     Ok(Commit {
-        oid: oid.to_string(),
+        oid: commit.id().to_string(),
         seconds: commit.time().seconds(),
         message: commit.summary()?.unwrap_or("Checkpoint").to_owned(),
         items: items.into_iter().collect(),
     })
+}
+
+fn discover(repo: &Repository, oid: Oid) -> Result<Commit> {
+    let commit = repo.find_commit(oid)?;
+    let tree = commit.tree()?;
+    let old = (commit.parent_count() > 0)
+        .then(|| commit.parent(0)?.tree())
+        .transpose()?;
+    let diff = repo.diff_tree_to_tree(old.as_ref(), Some(&tree), None)?;
+    let items = diff
+        .deltas()
+        .filter_map(|delta| {
+            let file = delta.new_file();
+            let path = file.path().and_then(Path::to_str)?;
+            owner(&path.replace('\\', "/")).map(str::to_owned)
+        })
+        .collect();
+    commit_facts(&commit, items)
 }
 
 /// The caller holds the same Git lease used for publication. Only a newly
@@ -96,7 +82,7 @@ pub(super) fn prepare(repo: &Repository, store: &Store) -> Result<Option<Project
         hash.update([0]);
         hash.update(oid.as_bytes());
     }
-    let digest = crate::versioning::lfs::digest_hex(&hash.finalize());
+    let digest = crate::versioning::local_assets::digest_hex(&hash.finalize());
     let coverage = database(store.read(projection::coverage))?;
     let head_text = head.map(|oid| oid.to_string());
     if coverage
@@ -136,7 +122,7 @@ pub(super) fn prepare(repo: &Repository, store: &Store) -> Result<Option<Project
     for oid in database(store.read(|tx| projection::unknown(tx, &targets)))? {
         let oid = Oid::from_str(oid)?;
         if let std::collections::btree_map::Entry::Vacant(entry) = commits.entry(oid) {
-            entry.insert(commit(repo, oid)?);
+            entry.insert(discover(repo, oid)?);
         }
     }
     let order = if coverage
@@ -147,8 +133,14 @@ pub(super) fn prepare(repo: &Repository, store: &Store) -> Result<Option<Project
     } else if let (Some(head), Some((Some(previous), _))) = (head, coverage.as_ref()) {
         let current = repo.find_commit(head)?;
         if current.parent_count() == 1 && current.parent_id(0)?.to_string() == *previous {
-            commits.insert(head, commit(repo, head)?);
-            Order::Prepend(head.to_string())
+            let id = head.to_string();
+            if let std::collections::btree_map::Entry::Vacant(entry) = commits.entry(head)
+                && !database(store.read(|tx| projection::unknown(tx, std::slice::from_ref(&id))))?
+                    .is_empty()
+            {
+                entry.insert(discover(repo, head)?);
+            }
+            Order::Prepend(id)
         } else {
             backfill(repo, store, Some(head), &mut commits)?
         }
@@ -183,7 +175,7 @@ fn backfill(
     for oid in database(store.read(|tx| projection::unknown(tx, &order)))? {
         let oid = Oid::from_str(oid)?;
         if let std::collections::btree_map::Entry::Vacant(entry) = commits.entry(oid) {
-            entry.insert(commit(repo, oid)?);
+            entry.insert(discover(repo, oid)?);
         }
     }
     Ok(Order::Replace(order))
@@ -195,24 +187,19 @@ pub(crate) fn read(root: &Path, store: &Store, request: &HistoryRequest) -> Resu
         let head = crate::store::git::expected_head(tx)?;
         projection::page(tx, head.as_deref(), request)
     }))?;
-    let mut attachments = history::AttachmentPresence::default();
     let mut entries = Vec::new();
     for row in rows {
         let commit = repo.find_commit(Oid::from_str(&row.oid)?)?;
-        let created_at = chrono::DateTime::from_timestamp(row.seconds, 0)
-            .ok_or_else(|| failure("Invalid checkpoint time"))?
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let instant = jiff::Timestamp::from_second(row.seconds)
+            .map_err(|_| failure("Invalid checkpoint time"))?;
+        let created_at = crate::time::format_seconds(instant);
         entries.push(HistoryEntry {
             id: row.oid,
             message: row.message,
             created_at,
             named_versions: row.names,
-            attachments_available: history::attachments_available(
-                &repo,
-                &commit.tree()?,
-                request.item_id.as_deref(),
-                &mut attachments,
-            )?,
+            kind: CommitKind::of(&commit),
+            device: commit_device(&commit),
         });
     }
     let cursor = if more {

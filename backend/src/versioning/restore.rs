@@ -9,7 +9,7 @@ use super::{
     repository::{self, Kind},
 };
 use crate::domain::project::{self, identity::ItemId};
-use crate::store::io::{self, LockMode};
+use crate::store::io;
 use git2::{Oid, Repository};
 use serde_json::{Value, json};
 use std::{
@@ -38,7 +38,7 @@ impl History {
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = super::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _process = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         self.checkpoint_locked(&repo)?;
         Ok(self.prepare_restore(&repo, request)?.preview)
@@ -50,9 +50,6 @@ impl History {
         request: &HistoryPreviewRequest,
     ) -> Result<Candidate> {
         let selected = super::history::reachable(repo, &request.commit_id)?;
-        if request.item_id.is_none() {
-            self.ensure_history_attachments(repo, selected)?;
-        }
         let (head, generation) = self.restore_base(repo)?;
         let (current, target, archived_tasks) = if let Some(id) = &request.item_id {
             scoped::destination(self, repo, head, selected, generation, id)?
@@ -71,7 +68,11 @@ impl History {
             .keys()
             .chain(target.keys().filter(|path| !current.contains_key(*path)))
         {
-            if current.get(path) == target.get(path) {
+            // Stats record the writing that happened, not content to return to.
+            if current.get(path) == target.get(path)
+                || path.starts_with("stats/")
+                || path.starts_with("decision-assets/")
+            {
                 continue;
             }
             let next = target.get(path).copied();
@@ -98,6 +99,9 @@ impl History {
                         HistoryChange::Added
                     },
                 });
+            } else if path.starts_with("relations/") {
+                // Tag edges change with their notes and count as neither
+                // attachments nor settings.
             } else if path.starts_with("assets/") {
                 changed_assets += 1;
             } else if path.starts_with("themes/") {
@@ -106,16 +110,6 @@ impl History {
                 changed_settings = true;
             }
             changes.insert(path.clone(), next);
-        }
-        for (path, oid) in &changes {
-            if repository::tracked(path) == Some(Kind::Binary)
-                && let Some(oid) = oid
-            {
-                self.ensure_history_asset(
-                    repo,
-                    &super::lfs::Pointer::parse(repo.find_blob(*oid)?.content())?,
-                )?;
-            }
         }
         let preview = HistoryPreview {
             commit_id: request.commit_id.clone(),
@@ -142,7 +136,7 @@ impl History {
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = super::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _process = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         self.checkpoint_locked(&repo)?;
         let mut candidate = self.prepare_restore(
@@ -167,8 +161,7 @@ impl History {
             {
                 let mut item: Value = serde_json::from_slice(repo.find_blob(*previous)?.content())?;
                 item["revision"] = json!(uuid::Uuid::now_v7().to_string());
-                item["modifiedAt"] =
-                    json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                item["modifiedAt"] = json!(crate::time::format_millis(jiff::Timestamp::now()));
                 *oid = Some(repo.blob(&project::canonical_json::to_vec(&item)?)?);
             }
         }
@@ -203,9 +196,11 @@ impl History {
             .read(|tx| {
                 Ok((
                     crate::store::git::expected_head(tx)?,
-                    tx.query_row::<i64, _, _>("SELECT generation FROM project_state", [], |row| {
-                        row.get(0)
-                    })?,
+                    tx.query_row::<i64, _, _>(
+                        "SELECT content_generation FROM project_state",
+                        [],
+                        |row| row.get(0),
+                    )?,
                     tx.query_row::<bool, _, _>(
                         "SELECT EXISTS(SELECT 1 FROM dirty_path)",
                         [],
@@ -332,20 +327,64 @@ pub(super) fn validate_complete(repo: &Repository, files: &BTreeMap<String, Oid>
     validate_all(repo, &config, files)
 }
 
+/// Parses each item twice, in parallel batches: once to collect identities and
+/// check the item on its own, once to check its relationships.
 fn validate_all(repo: &Repository, config: &Value, files: &BTreeMap<String, Oid>) -> Result<()> {
+    use rayon::prelude::*;
     let mut items = BTreeMap::new();
     for (path, oid) in files {
         if path.starts_with("items/") {
             items.insert(item_id(path)?, *oid);
         }
     }
-    project::candidate::validate(config, items.keys().copied(), |id| {
-        let blob = repo
-            .find_blob(items[id])
-            .map_err(|error| error.to_string())?;
-        serde_json::from_slice(blob.content()).map_err(|error| error.to_string())
+    let themes = super::sync::validation::complete_packages(repo, files)?;
+    let ids = items.keys().copied().collect::<Vec<_>>();
+    // A Repository is not shared between threads: each worker keeps its own
+    // handle, opened once, with its own object cache.
+    let handles = (0..rayon::current_num_threads())
+        .map(|_| Repository::open_bare(repo.path()).map(std::sync::Mutex::new))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    project::candidate::validate(config, &ids, |batch, first| {
+        batch
+            .par_iter()
+            .map(|id| {
+                let worker = rayon::current_thread_index().unwrap_or(0) % handles.len();
+                let opened = handles[worker]
+                    .lock()
+                    .map_err(|_| "A Git reader failed".to_owned())?;
+                let blob = opened
+                    .find_blob(items[id])
+                    .map_err(|error| error.to_string())?;
+                let item = serde_json::from_slice::<Value>(blob.content());
+                drop(blob);
+                drop(opened);
+                let item = item.map_err(|error| error.to_string())?;
+                if first {
+                    super::sync::validation::complete_item(files, &themes, &item)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(item)
+            })
+            .collect()
     })?;
-    super::sync::validation::packages(repo, files)?;
+    validate_edge_files(repo, files, &BTreeMap::new())
+}
+
+/// Each changed edge file must be exactly what a checkpoint writes.
+fn validate_edge_files(
+    repo: &Repository,
+    files: &BTreeMap<String, Oid>,
+    base: &BTreeMap<String, Oid>,
+) -> Result<()> {
+    for (path, oid) in files {
+        if base.get(path) == Some(oid) {
+            continue;
+        }
+        if let Some((_, bucket)) = project::edge_files::parse_path(path) {
+            project::edge_files::decode(repo.find_blob(*oid)?.content(), &bucket)
+                .map_err(|error| failure(format!("{path}: {error}")))?;
+        }
+    }
     Ok(())
 }
 
@@ -353,9 +392,12 @@ fn validate_all(repo: &Repository, config: &Value, files: &BTreeMap<String, Oid>
 /// removal, a changed type or state, or any property declaration change.
 fn affects_dependents(before: Option<&Value>, after: Option<&Value>) -> bool {
     let property = |value: Option<&Value>| value.is_some_and(|v| v["meta"]["type"] == "property");
+    // A new All notes must be the only one, which only a full check can tell.
+    let all_notes =
+        |value: Option<&Value>| value.is_some_and(|v| v["content"]["builtin"].is_string());
     match (before, after) {
         (_, None) => true,
-        (None, Some(_)) => property(after),
+        (None, Some(_)) => property(after) || all_notes(after),
         (Some(old), Some(new)) => {
             old["meta"]["type"] != new["meta"]["type"]
                 || old["meta"]["state"] != new["meta"]["state"]
@@ -392,9 +434,6 @@ pub(super) fn validate_changes(
     let mut catalogue = project::candidate::Catalogue::default();
     let mut observed = BTreeSet::new();
     let mut targets = BTreeSet::new();
-    if let Some(id) = config["defaultWorkspaceId"].as_str() {
-        targets.insert(id.to_owned());
-    }
     for (id, value) in &changed {
         catalogue.observe(id, value)?;
         observed.insert((*id).to_owned());
@@ -417,13 +456,12 @@ pub(super) fn validate_changes(
             catalogue.observe(id, &json(repo, *oid)?)?;
         }
     }
-    if let Some(issue) = catalogue.default_workspace(&config)? {
-        return Err(failure(issue.to_string()));
-    }
     for (_, value) in &changed {
         if let Some(issue) = catalogue.check(value)?.first() {
             return Err(failure(issue.to_string()));
         }
     }
+    super::sync::validation::check_decision_assets(repo, files, base)?;
+    validate_edge_files(repo, files, base)?;
     super::sync::validation::changed_packages(repo, files, base)
 }

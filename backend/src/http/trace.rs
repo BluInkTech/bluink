@@ -25,6 +25,7 @@ struct Timings {
     queue: Duration,
     admission: Duration,
     sqlite_queue: Duration,
+    sqlite_reader: Duration,
     sqlite_begin: Duration,
     execute: Duration,
     storage_lock: Duration,
@@ -67,9 +68,11 @@ impl Record {
         let mut timings = self.timings();
         timings.admission = waits.admission;
         timings.sqlite_queue = waits.sqlite_queue;
+        timings.sqlite_reader = waits.sqlite_reader;
         timings.sqlite_begin = waits.sqlite_begin;
-        timings.execute =
-            elapsed.saturating_sub(waits.admission + waits.sqlite_queue + waits.sqlite_begin);
+        timings.execute = elapsed.saturating_sub(
+            waits.admission + waits.sqlite_queue + waits.sqlite_reader + waits.sqlite_begin,
+        );
         // These are parts of execution, not additional request phases.
         timings.storage_lock = waits.storage_lock;
         timings.sqlite_write = waits.sqlite_write;
@@ -130,6 +133,7 @@ impl Drop for Completion {
                         admission_ms = milliseconds(timings.admission),
                         sqlite_begin_ms = milliseconds(timings.sqlite_begin),
                         sqlite_queue_ms = milliseconds(timings.sqlite_queue),
+                        sqlite_reader_ms = milliseconds(timings.sqlite_reader),
                         execute_ms = milliseconds(timings.execute),
                         storage_lock_ms = milliseconds(timings.storage_lock),
                         sqlite_write_ms = milliseconds(timings.sqlite_write),
@@ -206,13 +210,15 @@ mod tests {
             waits::Timings {
                 admission: Duration::from_millis(5),
                 sqlite_queue: Duration::from_millis(8),
+                sqlite_reader: Duration::from_millis(10),
                 sqlite_begin: Duration::from_millis(2),
                 storage_lock: Duration::from_millis(20),
                 sqlite_write: Duration::from_millis(30),
             },
         );
         let timings = record.timings();
-        assert_eq!(timings.execute, Duration::from_millis(85));
+        assert_eq!(timings.execute, Duration::from_millis(75));
+        assert_eq!(timings.sqlite_reader, Duration::from_millis(10));
         assert_eq!(timings.storage_lock, Duration::from_millis(20));
         assert_eq!(timings.sqlite_write, Duration::from_millis(30));
     }

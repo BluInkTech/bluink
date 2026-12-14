@@ -70,15 +70,20 @@ fn analytics_scopes_preserve_dense_calendar_days_after_rejected_activity_update(
     let project = TestProject::new("analytics-scopes");
     let app = project.application();
     app.initialize_sync().unwrap();
+    let [research, other] = ["Research", "Other"].map(|name| super::create_tag(&app, name));
     let first = crate::application::item_writes::write_item_input(&app.root,
-        json!({"meta":{"type":"page","title":"First"},"tags":["research"],"content":page_content("one two")}),
+        json!({"meta":{"type":"page","title":"First"},"tags":[research],"content":page_content("one two")}),
         None, "2026-10-25").unwrap()["item"].clone();
     let second = crate::application::item_writes::write_item_input(&app.root,
-        json!({"meta":{"type":"page","title":"Second"},"tags":["other"],"content":page_content("three four five")}),
+        json!({"meta":{"type":"page","title":"Second"},"tags":[other],"content":page_content("three four five")}),
         None, "2026-10-25").unwrap()["item"].clone();
-    crate::application::item_writes::write_item_input(&app.root,
-        json!({"id":first["id"],"meta":first["meta"],"tags":["research"],"content":page_content("one two three four")}),
-        first["revision"].as_str(), "2026-10-26").unwrap();
+    crate::application::item_writes::write_item_input(
+        &app.root,
+        json!({"id":first["id"],"meta":first["meta"],"content":page_content("one two three four")}),
+        first["revision"].as_str(),
+        "2026-10-26",
+    )
+    .unwrap();
     app.initialize_sync().unwrap();
     let request = json!({"startDate":"2026-10-24","endDate":"2026-10-26"});
     let all = execute(&app, "read_dashboard_analytics", request.clone()).unwrap();
@@ -91,7 +96,7 @@ fn analytics_scopes_preserve_dense_calendar_days_after_rejected_activity_update(
     assert_eq!(all["summary"]["currentStreak"], 2);
     assert_eq!(all["summary"]["bestStreak"], 2);
     let mut scope = request.clone();
-    scope["query"] = json!(criteria([tag("research")]));
+    scope["query"] = json!(criteria([tag(&research)]));
     assert_eq!(
         execute(&app, "read_dashboard_analytics", scope).unwrap()["summary"]["wordsAdded"],
         4
@@ -99,7 +104,7 @@ fn analytics_scopes_preserve_dense_calendar_days_after_rejected_activity_update(
     let details = execute(
         &app,
         "read_dashboard_day_details",
-        json!({"date":"2026-10-25","query":criteria([tag("research")])}),
+        json!({"date":"2026-10-25","query":criteria([tag(&research)])}),
     )
     .unwrap();
     assert_eq!(details["items"].as_array().unwrap().len(), 1);
@@ -110,7 +115,7 @@ fn analytics_scopes_preserve_dense_calendar_days_after_rejected_activity_update(
         execute(
             &app,
             "read_dashboard_day_details",
-            json!({"date":"2026-10-25","query":criteria([tag("other")])})
+            json!({"date":"2026-10-25","query":criteria([tag(&other)])})
         )
         .unwrap()["items"][0]["id"],
         second["id"]

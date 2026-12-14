@@ -110,9 +110,8 @@ mod tests {
         assert!(store.worker.lock().unwrap().worker.is_none());
         let mut first = store.acquire_session().unwrap();
         let mut second = store.acquire_session().unwrap();
-        let remote = super::super::transport::Remote::Local(root.join("remote.git"));
         store.cancel_sync();
-        let previous_auth = store.auth(&remote).unwrap();
+        let previous = store.exchange().unwrap();
         let thread = store
             .worker
             .lock()
@@ -135,11 +134,11 @@ mod tests {
         second.close().unwrap();
         assert!(store.worker.lock().unwrap().worker.is_none());
         store.cancel_sync();
-        assert!(previous_auth.check_cancelled().is_err());
-        assert!(store.auth(&remote).is_err());
+        assert!(previous.check_cancelled().is_err());
+        assert!(store.exchange().is_err());
         let next = store.acquire_session().unwrap();
-        assert!(store.auth(&remote).is_ok());
-        assert!(previous_auth.check_cancelled().is_err());
+        assert!(store.exchange().is_ok());
+        assert!(previous.check_cancelled().is_err());
         assert_ne!(
             store
                 .worker

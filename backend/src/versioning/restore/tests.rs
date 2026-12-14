@@ -123,10 +123,10 @@ fn scoped_preview_checks_restored_references_without_decoding_unrelated_blobs() 
     scoped::destination(&store, &repo, head, selected, generation, id).unwrap();
     assert!(scoped::destination(&store, &repo, head, selected, -1, id).is_err());
     let mut invalid = page.clone();
-    invalid["pins"] = json!([uuid::Uuid::now_v7().to_string()]);
+    invalid["meta"]["priority"] = json!("high");
     let error =
         scoped::destination(&store, &repo, head, historical(&invalid), generation, id).unwrap_err();
-    assert!(error.to_string().contains("workspace"), "{error}");
+    assert!(error.to_string().contains("number"), "{error}");
 }
 
 #[test]
@@ -167,24 +167,35 @@ fn restore_creates_fresh_revision_and_retains_superseded_content() {
     assert_eq!(current["content"], original["content"]);
     assert_ne!(current["revision"], original["revision"]);
     assert_ne!(current["revision"], changed["revision"]);
+    // The superseded save stays provable for an editor still holding it.
     store
         .canonical()
         .unwrap()
         .read(|tx| {
-            assert_eq!(
-                crate::store::item::read_revision(
-                    tx,
-                    changed["id"].as_str().unwrap(),
-                    changed["revision"].as_str().unwrap()
-                )?
-                .unwrap(),
-                changed
-            );
+            let header =
+                crate::store::item::read_header(tx, changed["id"].as_str().unwrap())?.unwrap();
+            assert!(crate::store::item::base_matches(
+                tx,
+                header.id,
+                changed["revision"].as_str().unwrap(),
+                &changed
+            )?);
             Ok(())
         })
         .unwrap();
     assert!(!store.status().unwrap().dirty);
     assert!(!root.join("items").exists());
+    let history = store
+        .history(&crate::versioning::model::HistoryRequest {
+            item_id: Some(original["id"].as_str().unwrap().into()),
+            before: None,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(
+        history.entries[0].kind,
+        crate::versioning::model::CommitKind::Restore
+    );
 }
 
 #[test]
@@ -255,12 +266,12 @@ fn restore_cannot_remove_or_reopen_current_decisions() {
         left: Source::Commit {
             id: "a".into(),
             committer_time: 1,
-            device: "Laptop".into(),
+            device: Some("00000000-0000-7000-8000-000000000001".into()),
         },
         right: Source::Commit {
             id: "b".into(),
             committer_time: 2,
-            device: "Desktop".into(),
+            device: Some("00000000-0000-7000-8000-000000000002".into()),
         },
     };
     let merged = merge_item(&context, Some(&base), Some(&left), Some(&right)).unwrap();
@@ -274,8 +285,7 @@ fn restore_cannot_remove_or_reopen_current_decisions() {
     })
     .unwrap();
     let mut resolved = open.clone();
-    resolved["content"]["resolution"] =
-        json!({"selection":"first","resolved_at":"2026-10-31T12:00:00.000Z","device":"Laptop"});
+    resolved["content"]["resolution"] = json!({"selection":"first","resolved_at":"2026-10-31T12:00:00.000Z","device":"00000000-0000-7000-8000-000000000001"});
     let identity = ItemId::try_from(open["id"].as_str().unwrap()).unwrap();
     let path = format!(
         "items/{}/{}.json",
@@ -353,14 +363,158 @@ fn incremental_validation_checks_changes_and_dependents_of_changed_targets() {
     edited["meta"]["title"] = json!("Edited");
     validate_changes(&repo, &with(&accepted, &edited), &accepted).unwrap();
     // A changed item's own references are checked.
-    let mut pinned = page.clone();
-    pinned["pins"] = json!([uuid::Uuid::now_v7().to_string()]);
-    let error = validate_changes(&repo, &with(&base, &pinned), &base).unwrap_err();
-    assert!(error.to_string().contains("workspace"), "{error}");
+    let mut mistyped = page.clone();
+    mistyped["meta"]["priority"] = json!("high");
+    let error = validate_changes(&repo, &with(&base, &mistyped), &base).unwrap_err();
+    assert!(error.to_string().contains("number"), "{error}");
     // Archiving the owner rechecks its unchanged active task.
     let mut archived = page;
     archived["meta"]["state"] = json!("archived");
     assert!(validate_changes(&repo, &with(&base, &archived), &base).is_err());
     drop(repo);
     store.stop().unwrap();
+}
+
+#[test]
+fn page_restore_keeps_current_tags_and_project_restore_returns_old_ones() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("project");
+    test_support::create(&root, "UTC").unwrap();
+    let store = History::register(&root, temporary.path().join("user").to_str()).unwrap();
+    store.initialize().unwrap();
+    let canonical = crate::store::Store::shared(&root).unwrap();
+    let [old, new] = ["Old", "New"].map(|name| {
+        crate::application::catalogue_writes::create_tag(&canonical, name)
+            .unwrap()
+            .id
+    });
+    let page = test_support::save(
+        &root,
+        json!({"meta":{"type":"page","title":"Original"},"content":{"document":{"type":"doc","content":[{"type":"paragraph"}]}}}),
+        None,
+        "2026-11-01",
+    )
+    .unwrap()["item"]
+        .clone();
+    let id = page["id"].as_str().unwrap().to_owned();
+    let tags = |id: &str| {
+        canonical
+            .read(|tx| crate::store::edges::tags_of(tx, id))
+            .unwrap()
+    };
+    crate::store::edges::set_item_tags(&canonical, &id, vec![old.clone()]).unwrap();
+    let first = store.checkpoint().unwrap().head.unwrap();
+    test_support::save(
+        &root,
+        json!({"id":id,"meta":{"title":"Changed"}}),
+        page["revision"].as_str(),
+        "2026-11-01",
+    )
+    .unwrap();
+    crate::store::edges::set_item_tags(&canonical, &id, vec![new.clone()]).unwrap();
+    let restore = |item_id: Option<String>| {
+        let preview = store
+            .preview_restore(&HistoryPreviewRequest {
+                commit_id: first.clone(),
+                item_id: item_id.clone(),
+            })
+            .unwrap();
+        store
+            .apply_restore(&HistoryRestoreRequest {
+                commit_id: first.clone(),
+                item_id,
+                expected_head: preview.expected_head,
+                expected_generation: preview.expected_generation,
+            })
+            .unwrap();
+    };
+    // History restores a page's content only; its tags stay as they are now.
+    restore(Some(id.clone()));
+    assert_eq!(
+        test_support::read(&root, &id).unwrap().unwrap()["meta"]["title"],
+        "Original"
+    );
+    assert_eq!(tags(&id), [new]);
+    // Restoring the project restores everything, edge files included.
+    restore(None);
+    assert_eq!(tags(&id), [old]);
+    drop(canonical);
+    store.stop().unwrap();
+    drop(store);
+    temporary.close().unwrap();
+}
+
+#[test]
+fn incoming_trees_with_malformed_edge_files_are_rejected() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("project");
+    test_support::create(&root, "UTC").unwrap();
+    let store = History::register(&root, temporary.path().join("user").to_str()).unwrap();
+    store.initialize().unwrap();
+    let head = store.checkpoint().unwrap().head.unwrap();
+    let repo = super::super::checkpoints::open(&root).unwrap();
+    let head = Oid::from_str(&head).unwrap();
+    let source = "01a0e2a0-0000-7000-8000-000000000001";
+    let path =
+        project::edge_files::path_for(project::edge_files::TAG, &ItemId::try_from(source).unwrap());
+    for content in [
+        format!("{source}\tNOT-A-TAG\n"),
+        format!("{source}\t{source}"),
+        String::new(),
+    ] {
+        let blob = repo.blob(content.as_bytes()).unwrap();
+        let tree = repository::changed_tree(
+            &repo,
+            Some(head),
+            &BTreeMap::from([(path.clone(), Some(blob))]),
+        )
+        .unwrap();
+        let files = repository::files(&repo, head).unwrap();
+        let mut incoming = files.clone();
+        incoming.insert(path.clone(), blob);
+        assert!(
+            validate_changes(&repo, &incoming, &files).is_err(),
+            "{content:?}"
+        );
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
+        let parent = repo.find_commit(head).unwrap();
+        let commit = repo
+            .commit(
+                None,
+                &signature,
+                &signature,
+                "Malformed",
+                &repo.find_tree(tree).unwrap(),
+                &[&parent],
+            )
+            .unwrap();
+        let error = super::super::checkpoints::delta::prepare(&root, &repo, head, commit)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("relations/tag/"), "{error}");
+    }
+    drop(repo);
+    store.stop().unwrap();
+    drop(store);
+    temporary.close().unwrap();
+}
+
+#[test]
+#[ignore = "times clone validation of the local generated demo"]
+fn time_validate_complete_on_the_demo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../demo-data-generator/output/project.git");
+    let repo = Repository::open_bare(path).unwrap();
+    let head = repo
+        .refname_to_id(crate::versioning::repository::BRANCH)
+        .unwrap();
+    let mut clock = std::time::Instant::now();
+    let mut lap = |name: &str| {
+        eprintln!("{name}: {:.1} s", clock.elapsed().as_secs_f64());
+        clock = std::time::Instant::now();
+    };
+    let files = crate::versioning::repository::files(&repo, head).unwrap();
+    lap("files");
+    validate_complete(&repo, &files).unwrap();
+    lap("validate_complete");
 }

@@ -5,7 +5,8 @@ use super::{Compiler, compile::comparison};
 use crate::domain::project::query::Comparison;
 use crate::domain::project::types::MetadataFieldValueType as Type;
 use crate::store::{Error, Result, fields};
-use chrono::{Datelike, Offset, TimeZone};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
+use rusqlite::types::Value;
 
 impl Compiler {
     pub(super) fn date(
@@ -19,91 +20,124 @@ impl Compiler {
             let value = self.bind(fields::time_value(kind, input)?);
             return Ok(format!("{column}{}{value}", comparison(operator)));
         }
-        let today = chrono::Utc::now()
-            .with_timezone(&self.timezone)
-            .date_naive();
+        let (start, end, day_precision) = self.civil_bounds(input)?;
+        let number = |date: Date| -> Result<i64> {
+            if kind == Type::Date {
+                return Ok(crate::time::epoch_days(date));
+            }
+            day_start(&self.timezone, date)
+        };
+        Ok(self.date_range(
+            column,
+            operator,
+            number(start)?,
+            number(end)?,
+            kind == Type::Date && day_precision,
+        ))
+    }
+
+    pub(super) fn completion_day(&mut self, operator: Comparison, input: &str) -> Result<String> {
+        let (start, end, day_precision) = self.civil_bounds(input)?;
+        Ok(self.date_range(
+            "activity.day",
+            operator,
+            start.to_string(),
+            end.to_string(),
+            day_precision,
+        ))
+    }
+
+    fn civil_bounds(&self, input: &str) -> Result<(Date, Date, bool)> {
+        let today = Timestamp::now()
+            .to_zoned_datetime(self.timezone.clone())
+            .date();
         // A relative date is a run of whole days; it compares like a single
         // day, by its first day, except that a match covers all of them.
-        let (start, end, day_precision) = if let Some((start, end)) =
-            crate::structured_query::relative_date_range(input, today)
-        {
-            (start, end, true)
-        } else {
-            let start = match input.len() {
-                4 => format!("{input}-01-01"),
-                7 => format!("{input}-01"),
-                10 => input.to_owned(),
-                _ => return Err(Error::Invalid("Enter a valid date.".into())),
-            };
-            let start = chrono::NaiveDate::parse_from_str(&start, "%Y-%m-%d")
-                .map_err(|error| Error::Invalid(error.to_string()))?;
-            let end = match input.len() {
-                4 => chrono::NaiveDate::from_ymd_opt(start.year() + 1, 1, 1),
-                7 => start.checked_add_months(chrono::Months::new(1)),
-                _ => start.succ_opt(),
-            }
-            .ok_or_else(|| Error::Invalid("Date range is out of bounds.".into()))?;
-            (start, end, input.len() == 10)
+        if let Some((start, end)) = crate::structured_query::relative_date_range(input, today) {
+            return Ok((start, end, true));
+        }
+        let start = match input.len() {
+            4 => format!("{input}-01-01"),
+            7 => format!("{input}-01"),
+            10 => input.to_owned(),
+            _ => return Err(Error::Invalid("Enter a valid date.".into())),
         };
-        let number = |date: chrono::NaiveDate| -> Result<i64> {
-            if kind == Type::Date {
-                return fields::time_value(kind, &date.to_string());
-            }
-            Ok(day_start(self.timezone, date))
-        };
-        let (lower, upper) = (number(start)?, number(end)?);
+        let start = Date::strptime("%Y-%m-%d", &start)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let end = match input.len() {
+            4 => Date::new(start.year() + 1, 1, 1),
+            7 => start.checked_add(1.months()),
+            _ => start.tomorrow(),
+        }
+        .map_err(|_| Error::Invalid("Date range is out of bounds.".into()))?;
+        Ok((start, end, input.len() == 10))
+    }
+
+    fn date_range(
+        &mut self,
+        column: &str,
+        operator: Comparison,
+        lower: impl Into<Value>,
+        upper: impl Into<Value>,
+        exact_day: bool,
+    ) -> String {
         let lower = self.bind(lower);
         if operator == Comparison::Match {
             let upper = self.bind(upper);
-            Ok(format!("({column}>={lower} AND {column}<{upper})"))
+            format!("({column}>={lower} AND {column}<{upper})")
         } else {
-            // The existing timestamp predicates compare a calendar prefix to
-            // complete canonical timestamps. Every instant on its boundary
-            // follows the shorter prefix, including midnight itself.
-            let operator = if kind != Type::Date || !day_precision {
+            // Values on a shorter calendar prefix's boundary sort after the prefix.
+            let operator = if exact_day {
+                operator
+            } else {
                 match operator {
                     Comparison::Gt => Comparison::Gte,
                     Comparison::Lte => Comparison::Lt,
                     other => other,
                 }
-            } else {
-                operator
             };
-            Ok(format!("{column}{}{lower}", comparison(operator)))
+            format!("{column}{}{lower}", comparison(operator))
         }
     }
 }
 
-/// The first instant of a calendar day in the project timezone. Where a DST
-/// change skips midnight, the day starts when the clock jumps: midnight under
-/// the offset in effect just before the gap.
-pub(crate) fn day_start(timezone: chrono_tz::Tz, date: chrono::NaiveDate) -> i64 {
-    let local = date.and_time(chrono::NaiveTime::MIN);
-    if let Some(start) = timezone.from_local_datetime(&local).earliest() {
-        return start.timestamp_millis();
-    }
-    let before = timezone
-        .offset_from_utc_datetime(&(local - chrono::Duration::days(1)))
-        .fix()
-        .local_minus_utc();
-    local.and_utc().timestamp_millis() - i64::from(before) * 1000
+/// Use the earlier instant when midnight repeats, and the offset before the
+/// transition when midnight falls in a gap.
+pub(crate) fn day_start(timezone: &TimeZone, date: Date) -> Result<i64> {
+    timezone
+        .to_ambiguous_timestamp(date.at(0, 0, 0, 0))
+        .compatible()
+        .map(crate::time::epoch_millis)
+        .map_err(|error| Error::Invalid(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::day_start;
+    use super::*;
 
     #[test]
     fn a_day_whose_midnight_is_skipped_starts_when_the_clock_jumps() {
-        let day = |text| chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap();
+        let day = |text: &str| text.parse::<Date>().unwrap();
         // Beirut skips 00:00–01:00 on 29 March 2026; 01:00 +03:00 is 22:00Z.
         assert_eq!(
-            day_start(chrono_tz::Asia::Beirut, day("2026-03-29")),
+            day_start(
+                &crate::time::project_timezone("Asia/Beirut").unwrap(),
+                day("2026-03-29")
+            )
+            .unwrap(),
             1_774_735_200_000
         );
         assert_eq!(
-            day_start(chrono_tz::UTC, day("2026-10-31")),
+            day_start(&TimeZone::UTC, day("2026-10-31")).unwrap(),
             1_793_404_800_000
         );
+    }
+
+    #[test]
+    fn repeated_midnight_uses_its_first_instant() {
+        let havana = crate::time::project_timezone("America/Havana").unwrap();
+        let midnight = day_start(&havana, jiff::civil::date(2026, 11, 1)).unwrap();
+        let first = crate::time::parse_instant_millis("2026-11-01T04:00:00Z").unwrap();
+        assert_eq!(midnight, first);
     }
 }

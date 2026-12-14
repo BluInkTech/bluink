@@ -9,8 +9,7 @@ use std::fmt::Write as _;
 
 pub(crate) struct Scope<'a> {
     pub(crate) document: Option<&'a QueryDocument>,
-    pub(crate) pin_scope_id: Option<&'a str>,
-    pub(crate) timezone: chrono_tz::Tz,
+    pub(crate) timezone: jiff::tz::TimeZone,
     pub(crate) limit: u32,
     pub(crate) offset: u32,
 }
@@ -20,8 +19,8 @@ impl Scope<'_> {
         self.document
             .filter(|doc| !doc.is_empty())
             .map(|doc| {
-                query::compile(tx, doc, self.pin_scope_id, self.timezone)
-                    .map(|compiled| compiled.selection())
+                query::compile_filter(tx, doc, self.timezone.clone(), 0)
+                    .map(query::CompiledFilter::selection)
             })
             .transpose()
     }
@@ -56,8 +55,8 @@ pub(crate) fn tasks(
     }
     // Conditions on the tasks themselves, such as a context or a start date.
     if let Some(document) = task_query.filter(|document| !document.is_empty()) {
-        let (selection, params) = query::compile(tx, document, scope.pin_scope_id, scope.timezone)?
-            .selection_after(values.len());
+        let (selection, params) =
+            query::compile_filter(tx, document, scope.timezone.clone(), values.len())?.selection();
         values.extend(params);
         let _ = write!(filter, " AND i.id IN ({selection})");
     }
@@ -73,14 +72,18 @@ pub(crate) fn tasks(
         &format!("SELECT count(*) FROM {from} WHERE {filter}"),
         &values,
     )?;
+    // Open tasks come by when they next ask for attention: the due date, or
+    // the start date when there is none, so one starting tomorrow sits with
+    // those due tomorrow. Both are ISO dates, which sort as text.
+    let when = "COALESCE(json_extract(i.header_json,'$.meta.due_date'),json_extract(i.header_json,'$.meta.start_date'))";
     let order = if completed {
-        "t.completed_ms DESC,i.uuid ASC"
+        "t.completed_ms DESC,i.uuid ASC".to_owned()
     } else {
-        "(t.due_day IS NULL) ASC,t.due_day ASC,i.modified_ms DESC,i.uuid ASC"
+        format!("({when} IS NULL) ASC,{when} ASC,i.modified_ms DESC,i.uuid ASC")
     };
     let pagination = page(&mut values, scope);
     let sql = format!(
-        "SELECT n.uuid,i.uuid,i.revision,n.title,t.text,json_extract(i.header_json,'$.createdAt'),json_extract(b.content_json,'$.completedAt'),json_extract(i.header_json,'$.meta.due_date'),json_extract(i.header_json,'$.modifiedAt'),i.header_json->'$.meta' FROM {from} JOIN body b ON b.id=i.body_id WHERE {filter} ORDER BY {order} {pagination}"
+        "SELECT n.uuid,i.uuid,i.revision,n.title,t.text,json_extract(i.header_json,'$.createdAt'),json_extract(b.content_json,'$.completedAt'),json_extract(i.header_json,'$.meta.due_date'),json_extract(i.header_json,'$.modifiedAt'),i.header_json->'$.meta',json_extract(b.content_json,'$.notes'),b.content_json->'$.checklist' FROM {from} JOIN item_body b ON b.item_id=i.id WHERE {filter} ORDER BY {order} {pagination}"
     );
     let items = tx
         .prepare(&sql)?
@@ -96,6 +99,10 @@ pub(crate) fn tasks(
                 due_date: row.get(7)?,
                 modified_at: row.get(8)?,
                 properties: task_properties(&row.get::<_, String>(9)?),
+                notes: row.get(10)?,
+                checklist: row
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|steps| serde_json::from_str(&steps).ok()),
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -131,16 +138,22 @@ pub(crate) fn passages(
         "i.type='page' AND i.state='active' AND e.named_kind='label' AND e.named_key=?{}{selection}",
         values.len()
     );
-    let from = "passage p JOIN item i ON i.id=p.item_id JOIN passage_label pl ON pl.item_id=p.item_id AND pl.block_id=p.block_id JOIN entity e ON e.id=pl.label_id";
+    // Every labelled block has a passage (the foreign key cascades), so the
+    // keys come from the label rows alone.
+    let from = "entity e JOIN passage_label pl ON pl.label_id=e.id JOIN item i ON i.id=pl.item_id";
     let count = count(
         tx,
         &format!("SELECT count(*) FROM {from} WHERE {filter}"),
         &values,
     )?;
     let pagination = page(&mut values, scope);
-    let sql=format!("SELECT i.uuid,p.block_id,i.revision,i.title,p.text,p.fragment_json,p.truncated,
+    // Sort and page the keys first, then read text, fragments and labels for
+    // that page only: sorting whole rows for a label on thousands of
+    // paragraphs outlasted the read timeout.
+    let sql=format!("WITH chosen AS (SELECT pl.item_id,pl.block_id,i.uuid FROM {from} WHERE {filter} ORDER BY i.uuid,pl.block_id {pagination})
+        SELECT i.uuid,p.block_id,i.revision,i.title,p.text,p.fragment_json,p.truncated,
         (SELECT json_group_array(named_key) FROM (SELECT e2.named_key FROM passage_label l JOIN entity e2 ON e2.id=l.label_id WHERE l.item_id=p.item_id AND l.block_id=p.block_id ORDER BY e2.named_key))
-        FROM {from} WHERE {filter} ORDER BY i.uuid,p.block_id {pagination}");
+        FROM chosen c JOIN passage p ON p.item_id=c.item_id AND p.block_id=c.block_id JOIN item i ON i.id=c.item_id ORDER BY c.uuid,c.block_id");
     let mut statement = tx.prepare(&sql)?;
     let mut rows = statement.query(params_from_iter(values.iter()))?;
     let mut items = Vec::new();

@@ -6,22 +6,25 @@
 pub(crate) mod activity;
 pub(crate) mod assets;
 pub(crate) mod backup;
-mod block_facts;
 pub(crate) mod body;
 pub(crate) mod changes;
 pub(crate) mod commands;
-pub(crate) mod draft;
+pub(crate) mod dashboards;
+pub(crate) mod edges;
 mod error;
 pub(crate) mod fields;
+pub(crate) mod folders;
 pub(crate) mod fts;
 pub(crate) mod git;
 pub(crate) mod io;
 pub(crate) mod item;
+pub(crate) mod labels;
 mod location;
 pub(crate) mod maintenance;
 pub(crate) mod migrations;
 pub(crate) mod mutations;
 pub(crate) mod normalize;
+mod notify;
 pub(crate) mod portable;
 pub(crate) mod project;
 mod projection_version;
@@ -29,15 +32,19 @@ pub(crate) mod projections;
 pub(crate) mod query;
 pub(crate) mod receipts;
 mod reproject;
+#[cfg(test)]
+mod saves;
 pub(crate) use projection_version::rebuild_project;
 pub(crate) mod reads;
 pub(crate) mod relations;
 pub(crate) mod render_pins;
 pub(crate) mod snapshot;
 pub(crate) mod snapshots;
+pub(crate) mod tag_tidying;
 #[cfg(test)]
 mod tests;
 pub(crate) mod theme_packages;
+mod warm;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
@@ -55,12 +62,16 @@ use uuid::Uuid;
 pub(crate) use error::{Error, Result};
 
 pub(crate) const DATABASE_NAME: &str = "project.sqlite3";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
 const PROJECTOR_VERSION: i64 = 1;
 const READERS: usize = 4;
 const WRITER_QUEUE: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const SCHEMA: &str = include_str!("store/schema.sql");
+const SCHEMA: &str = concat!(
+    include_str!("store/schema.sql"),
+    include_str!("store/page_facet_schema.sql"),
+    include_str!("store/tag_name_schema.sql"),
+);
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
 pub(crate) struct WriteTiming {
@@ -73,13 +84,14 @@ type OpenStores = std::collections::BTreeMap<PathBuf, Weak<Store>>;
 static STORES: OnceLock<Mutex<OpenStores>> = OnceLock::new();
 
 pub(crate) struct Store {
-    facet_cache: Mutex<reads::catalogue::FacetCache>,
+    facet_cache: reads::catalogue::FacetCache,
     render_leases: Mutex<std::collections::BTreeSet<String>>,
     path: PathBuf,
     readers: Mutex<Vec<Connection>>,
     available: Condvar,
     writer: Option<Sender<Job>>,
     worker: Option<JoinHandle<()>>,
+    notifier: notify::Notifier,
 }
 
 impl Store {
@@ -126,8 +138,8 @@ impl Store {
         transaction.execute_batch(git::SCHEMA)?;
         transaction.execute(
             "INSERT INTO project_state (singleton, project_uuid, generation, change_epoch,
-                change_floor, manifest_generation, projector_version)
-             VALUES (1, ?1, 0, ?2, 0, 0, ?3)",
+                change_floor, projector_version)
+             VALUES (1, ?1, 0, ?2, 0, ?3)",
             params![
                 project_id.to_string(),
                 Uuid::now_v7().to_string(),
@@ -158,6 +170,7 @@ impl Store {
                 Ok(reader)
             })
             .collect::<Result<Vec<_>>>()?;
+        let notifier = notify::Notifier::start(&path, changes::head(&connection)?)?;
         let (sender, receiver): (Sender<Job>, Receiver<Job>) = bounded(WRITER_QUEUE);
         let worker = thread::Builder::new()
             .name("bluink-sqlite-writer".to_owned())
@@ -170,11 +183,12 @@ impl Store {
         Ok(Self {
             path,
             render_leases: Mutex::default(),
-            facet_cache: Mutex::default(),
+            facet_cache: reads::catalogue::FacetCache::default(),
             readers: Mutex::new(readers),
             available: Condvar::new(),
             writer: Some(sender),
             worker: Some(worker),
+            notifier,
         })
     }
 
@@ -182,10 +196,36 @@ impl Store {
         &self.path
     }
 
+    /// The newest committed feed head, updated after each commit. It wakes a
+    /// subscriber; the changes themselves come from `read_changes`.
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<changes::ChangeCursor> {
+        self.notifier.subscribe()
+    }
+
+    /// One snapshot for work longer than a request: a checkpoint reads every
+    /// dirty source in it while writing Git objects. Its own read-only
+    /// connection leaves the request readers free, and it has no deadline.
+    pub(crate) fn read_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut connection =
+            Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(REQUEST_TIMEOUT)?;
+        let transaction = connection.transaction()?;
+        projection_version::require_current(&transaction)?;
+        let result = read(&transaction)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
     /// All queries used for one response see the same short-lived snapshot.
     pub(crate) fn read<T>(&self, read: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let mut lease = self.reader(deadline)?;
+        let started = Instant::now();
+        let deadline = started + REQUEST_TIMEOUT;
+        let lease = self.reader(deadline);
+        crate::diagnostics::waits::sqlite_reader(started.elapsed());
+        let mut lease = lease?;
         let connection = lease.connection.as_mut().ok_or(Error::Closed)?;
         connection.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
         connection.progress_handler(1_000, Some(move || Instant::now() >= deadline))?;
@@ -201,6 +241,30 @@ impl Store {
     }
 
     /// Enqueue one atomic operation. Retryable callers retain their submission ID.
+    /// Prepares an unpublished database for a bulk load, such as an import into
+    /// its staging folder: a 256 MB page cache instead of SQLite's 2 MB, and no
+    /// fsync on each commit. Only for a database no one else can open yet; the
+    /// import's final WAL checkpoint, on a connection with full sync, makes it
+    /// durable before the folder is published.
+    pub(crate) fn tune_for_bulk_load(&self) -> Result<()> {
+        let (sender, receiver) = bounded(1);
+        let job: Job = Box::new(move |connection: &mut Connection| {
+            let _ = sender.send(
+                connection
+                    .execute_batch(
+                        "PRAGMA synchronous=OFF; PRAGMA cache_size=-262144; PRAGMA temp_store=MEMORY;",
+                    )
+                    .map_err(Error::from),
+            );
+        });
+        self.writer
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .send(job)
+            .map_err(|_| Error::Closed)?;
+        receiver.recv().map_err(|_| Error::Closed)?
+    }
+
     pub(crate) fn write<T: Send + 'static>(
         &self,
         write: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
@@ -226,6 +290,7 @@ impl Store {
         let started = Instant::now();
         let deadline = started + budget;
         let (sender, receiver) = bounded(1);
+        let publisher = self.notifier.publisher();
         let job = Box::new(move |connection: &mut Connection| {
             let dequeued = Instant::now();
             let cancel_requested = || {
@@ -260,7 +325,13 @@ impl Store {
                 if Instant::now() >= deadline || cancel_requested() {
                     return Err(Error::Busy);
                 }
+                // Read inside the transaction, so the head is exactly what
+                // commits; subscribers hear of it only once it has.
+                let head = changes::head(&transaction).ok();
                 transaction.commit()?;
+                if let Some(head) = head {
+                    notify::publish(&publisher, head);
+                }
                 let timing = WriteTiming {
                     queue: dequeued.duration_since(started),
                     begin: acquired.duration_since(begin),
@@ -369,6 +440,10 @@ fn configure(connection: &Connection) -> Result<()> {
     connection.pragma_update(None, "foreign_keys", true)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
+    // Deleted text is overwritten in the pages SQLite already rewrites, so a
+    // removed note does not linger in the database file's free space. Git
+    // history still holds it; deleting removes only the current version.
+    connection.pragma_update(None, "secure_delete", "FAST")?;
     connection.set_prepared_statement_cache_capacity(64);
     Ok(())
 }

@@ -90,12 +90,12 @@ async function checkInterface(origin) {
 		)
 }
 
-/** Start a plain server on a fresh project, check it, then stop it through
+/** Start a plain server on a new project, check it, then stop it through
  * standard input as a supervisor would. Windows cannot signal the child. */
 async function checkServer(launcher, project, env) {
 	const child = spawn(
 		process.execPath,
-		[launcher, 'server', '--no-tui', '--port', '0', '--project', project],
+		[launcher, 'server', '--plain', '--port', '0', '--project', project],
 		{ cwd: path.dirname(project), env, stdio: ['pipe', 'pipe', 'pipe'] },
 	)
 	let output = ''
@@ -155,6 +155,10 @@ export async function smokePackage(archive, expectedVersion, resources) {
 	}
 	const runInstalled = (command, args, options = {}) =>
 		run(command, args, { cwd: temporary, env, ...options })
+	// Bluink's project registry stays inside the smoke test, as npm's cache
+	// keeps using the real application-data folder.
+	const data = path.join(temporary, 'd')
+	const bluinkEnv = { ...env, LOCALAPPDATA: data, XDG_DATA_HOME: data }
 	try {
 		const prefix = path.join(temporary, 'install')
 		const resourceArchives =
@@ -318,12 +322,11 @@ export async function smokePackage(archive, expectedVersion, resources) {
 		if (wordFonts.schemaVersion !== 1 || !wordFonts.fonts.length)
 			throw new Error('Installed Word font manifest is missing or unsupported.')
 		const project = path.join(temporary, 'project')
-		const cli = (...args) => runInstalled(process.execPath, [launcher, ...args])
+		const cli = (...args) =>
+			runInstalled(process.execPath, [launcher, ...args], { env: bluinkEnv })
 		await cli(
 			'import',
-			'--source',
 			path.join(root, 'backend/test-fixtures/pdf-project'),
-			'--destination',
 			project,
 		)
 		const sourcePage = '01a0e2a0-0000-7000-8000-000000000004'
@@ -339,10 +342,9 @@ export async function smokePackage(archive, expectedVersion, resources) {
 			cli(
 				'export',
 				format,
+				note,
 				'--project',
 				project,
-				'--note',
-				note,
 				...options,
 				'--out',
 				out,
@@ -351,10 +353,9 @@ export async function smokePackage(archive, expectedVersion, resources) {
 			cli(
 				'publication',
 				'generate',
+				publication,
 				'--project',
 				project,
-				'--id',
-				publication,
 				'--format',
 				format,
 				'--output',
@@ -394,7 +395,9 @@ export async function smokePackage(archive, expectedVersion, resources) {
 			)
 		)
 			throw new Error('Packaged site output is missing the root page.')
-		await checkServer(launcher, path.join(temporary, 'fresh-project'), env)
+		const freshProject = path.join(temporary, 'fresh-project')
+		await cli('init', freshProject)
+		await checkServer(launcher, freshProject, bluinkEnv)
 		console.log(
 			`Installed command, server and exports pass on ${process.platform}/${process.arch}.`,
 		)

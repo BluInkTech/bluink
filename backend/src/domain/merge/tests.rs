@@ -63,12 +63,12 @@ fn context() -> Context {
         left: Source::Commit {
             id: "a".into(),
             committer_time: 100,
-            device: "Laptop".into(),
+            device: Some("00000000-0000-7000-8000-000000000001".into()),
         },
         right: Source::Commit {
             id: "b".into(),
             committer_time: 200,
-            device: "Desktop".into(),
+            device: Some("00000000-0000-7000-8000-000000000002".into()),
         },
     }
 }
@@ -141,27 +141,6 @@ fn identical_edits_and_volatile_envelopes_reuse_input_without_decisions() {
     let result = merge(&base, &left, &right);
     assert_eq!(result.decisions, []);
     assert_eq!(result.candidate, ItemCandidate::Existing(right));
-}
-
-#[test]
-fn set_membership_is_base_relative_and_order_is_not_an_edit() {
-    let mut base = page(vec![paragraph(1, "First")]);
-    base["tags"] = json!(["old", "keep"]);
-    let mut left = base.clone();
-    left["tags"] = json!(["keep", "new_left"]);
-    let mut right = base.clone();
-    right["tags"] = json!(["old", "new_right", "keep"]);
-    let result = merge(&base, &left, &right);
-    assert_eq!(
-        fields(&result)["tags"],
-        json!(["keep", "new_left", "new_right"])
-    );
-    assert_eq!(result.decisions, []);
-    right["tags"] = json!(["keep", "old"]);
-    assert_eq!(
-        merge(&base, &base, &right).candidate,
-        ItemCandidate::Existing(right)
-    );
 }
 
 #[test]
@@ -259,7 +238,7 @@ fn conflict_identity_ignores_source_commits_and_envelopes_but_not_base_epoch() {
     context.left = Source::Commit {
         id: "unrelated-commit".into(),
         committer_time: 101,
-        device: "Another name".into(),
+        device: Some("00000000-0000-7000-8000-000000000003".into()),
     };
     left["revision"] = json!("different-revision");
     assert_eq!(
@@ -289,7 +268,7 @@ fn draft_provisional_keeps_the_submitted_text_and_commit_ties_use_id() {
     let mut context = context();
     context.left = Source::Draft {
         submission_id: "draft-1".into(),
-        device: "Laptop".into(),
+        device: "00000000-0000-7000-8000-000000000001".into(),
     };
     context.right = Source::Revision {
         revision: "canonical".into(),
@@ -304,12 +283,12 @@ fn draft_provisional_keeps_the_submitted_text_and_commit_ties_use_id() {
     context.left = Source::Commit {
         id: "z".into(),
         committer_time: 100,
-        device: "A".into(),
+        device: Some("00000000-0000-7000-8000-000000000001".into()),
     };
     context.right = Source::Commit {
         id: "a".into(),
         committer_time: 100,
-        device: "B".into(),
+        device: Some("00000000-0000-7000-8000-000000000002".into()),
     };
     assert_eq!(
         merge_item(&context, Some(&base), Some(&left), Some(&right))
@@ -317,6 +296,34 @@ fn draft_provisional_keeps_the_submitted_text_and_commit_ties_use_id() {
             .candidate,
         ItemCandidate::Existing(left)
     );
+}
+
+#[test]
+fn a_draft_on_the_current_revision_matches_the_full_merge() {
+    let base = page(vec![paragraph(1, "First"), paragraph(2, "Second")]);
+    let mut left = base.clone();
+    change_text(&mut left, 1, "Second edited");
+    left["meta"]["title"] = json!("Retitled");
+    let mut context = context();
+    context.left = Source::Draft {
+        submission_id: "draft-1".into(),
+        device: "00000000-0000-7000-8000-000000000001".into(),
+    };
+    context.right = Source::Revision {
+        revision: "canonical".into(),
+        modified_at: "2026-10-30T12:00:00.000Z".into(),
+    };
+    // A volatile difference keeps the base distinct from the current revision,
+    // so this runs the field-by-field merge for comparison.
+    let mut current = base.clone();
+    current["analytics"] = json!({"current":{"wordCount":2}});
+    let full = merge_item(&context, Some(&base), Some(&left), Some(&current)).unwrap();
+    let short = merge_item(&context, Some(&base), Some(&left), Some(&base)).unwrap();
+    assert_eq!(short, full);
+    assert_eq!(short.candidate, ItemCandidate::Existing(left));
+    let mut invalid = base.clone();
+    invalid["content"]["document"]["content"][0]["attrs"]["id"] = json!("not-a-uuid");
+    assert!(merge_item(&context, Some(&base), Some(&invalid), Some(&base)).is_err());
 }
 
 fn ordered(numbers: &[usize]) -> Value {
@@ -615,11 +622,8 @@ fn property_option_reorder_merges_with_addition_and_conflicting_moves_need_a_dec
 }
 
 #[test]
-fn workspace_widgets_merge_independently_and_edit_survives_deletion() {
-    let mut base = ordered(&[1]);
-    base["meta"]["type"] = json!("workspace");
-    base["content"] =
-        serde_json::from_str(include_str!("../../../resources/workspace-starter.json")).unwrap();
+fn dashboard_widgets_merge_independently_and_edit_survives_deletion() {
+    let base = super::fixtures::dashboard(1);
     let mut left = base.clone();
     let mut right = base.clone();
     left["content"]["widgets"][0]["title"] = json!("My writing");
@@ -666,13 +670,10 @@ fn ignored_findings_merge_as_membership_without_touching_prose() {
 
 #[test]
 fn independently_created_items_merge_without_a_fabricated_base() {
-    let mut left = ordered(&[1]);
-    let mut right = ordered(&[2]);
-    left["tags"] = json!(["left"]);
-    right["tags"] = json!(["right"]);
+    let left = ordered(&[1]);
+    let right = ordered(&[2]);
     let result = merge_item(&context(), None, Some(&left), Some(&right)).unwrap();
     assert_eq!(order(&result), [2, 1].map(id));
-    assert_eq!(fields(&result)["tags"], json!(["left", "right"]));
     assert_eq!(result.decisions, []);
 }
 

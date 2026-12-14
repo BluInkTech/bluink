@@ -56,12 +56,7 @@ impl Application {
         let (prepared, decision, items) = {
             let _operation = self.begin_operation()?;
             self.history
-                .prepare_file_choice(
-                    &request.id,
-                    &request.expected,
-                    request.selection,
-                    &request.device,
-                )
+                .prepare_file_choice(&request.id, &request.expected, request.selection)
                 .map_err(decision_error)?
         };
         let result = self.accept_sync(&prepared);

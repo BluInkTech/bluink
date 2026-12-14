@@ -23,6 +23,45 @@ pub(crate) struct NamedVersion {
     pub(crate) commit_id: String,
 }
 
+/// What a commit records. Page History shows checkpoints in sessions and the
+/// rest on rows of their own.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) enum CommitKind {
+    Checkpoint,
+    Merge,
+    Restore,
+}
+
+impl CommitKind {
+    /// A merge has two parents and a restore names its source commit; every
+    /// other commit Bluink writes is a checkpoint.
+    pub(crate) fn of(commit: &git2::Commit<'_>) -> Self {
+        if commit.parent_count() > 1 {
+            Self::Merge
+        } else if trailer(commit, "Bluink-Restored-From").is_some() {
+            Self::Restore
+        } else {
+            Self::Checkpoint
+        }
+    }
+}
+
+/// One `Key: value` trailer line of a Bluink commit message.
+pub(crate) fn trailer<'a>(commit: &'a git2::Commit<'_>, key: &str) -> Option<&'a str> {
+    commit
+        .message()
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(": "))
+}
+
+pub(super) fn commit_device(commit: &git2::Commit<'_>) -> Option<String> {
+    let id = trailer(commit, "Bluink-Device")?;
+    crate::domain::project::identity::is_item_id(id).then(|| id.to_ascii_lowercase())
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -31,7 +70,40 @@ pub(crate) struct HistoryEntry {
     pub(crate) message: String,
     pub(crate) created_at: String,
     pub(crate) named_versions: Vec<NamedVersion>,
-    pub(crate) attachments_available: bool,
+    pub(crate) kind: CommitKind,
+    /// The UUID of the device that wrote the commit.
+    pub(crate) device: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct DeviceLabelsRequest {
+    pub(crate) observed: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct NameDeviceRequest {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct DeviceLabels {
+    pub(crate) current_id: String,
+    pub(crate) devices: Vec<DeviceLabel>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct DeviceLabel {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) number: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]

@@ -1,32 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
 
-//! SQLite captures become immutable Git objects in a bare repository. Ref CAS
-//! precedes a durable acknowledgement; no worktree or Git index participates.
+//! Dirty SQLite sources become immutable Git objects in a bare repository,
+//! read in one snapshot. Ref CAS precedes a durable acknowledgement; no
+//! worktree or Git index participates.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use git2::{Oid, Repository, RepositoryInitOptions};
-use uuid::Uuid;
 
 use crate::{
     domain::project::canonical_json,
     store::{self, git},
 };
 
-use super::{Result, failure, lfs, repository};
+use super::{Result, failure, local_assets, repository};
 
 pub(crate) const DIRECTORY: &str = "history.git";
 mod backup;
-pub(crate) use super::lfs::digest_hex;
+pub(crate) use super::local_assets::digest_hex;
 pub(super) mod delta;
 pub(crate) mod history;
-pub(in crate::versioning) mod inventory;
-pub(crate) use inventory::cover_backup;
 pub(crate) mod portable;
 pub(crate) use backup::{HistoryCopy, copy_pinned_history};
 
-pub(crate) struct VerifiedAsset(lfs::Pointer);
+pub(crate) struct VerifiedAsset(local_assets::Identity);
 
 impl VerifiedAsset {
     pub(crate) fn oid(&self) -> &str {
@@ -63,17 +65,13 @@ pub(crate) fn validate_record_path(path: &str) -> Result<()> {
 
 pub(crate) fn validate_asset_path(path: &str) -> Result<()> {
     validate_path(path)?;
-    if !(path.starts_with("assets/") || path.starts_with("themes/")) {
+    if !(path.starts_with("assets/")
+        || path.starts_with("themes/")
+        || path.starts_with("decision-assets/"))
+    {
         return Err(failure("Attachments require an owner asset or theme path"));
     }
     Ok(())
-}
-
-pub(crate) fn verify_asset(root: &Path, oid: &str, size: u64) -> Result<VerifiedAsset> {
-    let repo = open(root)?;
-    let pointer = lfs::Pointer::from_identity(oid, size)?;
-    pointer.verified_path(repo.path())?;
-    Ok(VerifiedAsset(pointer))
 }
 
 /// Current mappings already refer to verified immutable bytes. Streaming checks
@@ -83,23 +81,19 @@ pub(crate) fn available_asset_path(
     oid: &str,
     size: u64,
 ) -> Result<std::path::PathBuf> {
-    lfs::Pointer::from_identity(oid, size)?.stored_path(open(root)?.path())
+    local_assets::Identity::from_identity(oid, size)?.stored_path(open(root)?.path())
 }
 
-/// Verify the complete content identity when accepting or exporting an object.
-#[cfg(test)]
-pub(crate) fn verified_asset_path(root: &Path, oid: &str, size: u64) -> Result<std::path::PathBuf> {
-    lfs::Pointer::from_identity(oid, size)?.verified_path(open(root)?.path())
-}
-
-pub(crate) fn install_asset(root: &Path, file: &mut fs::File) -> Result<VerifiedAsset> {
-    let repo = open(root)?;
-    Ok(VerifiedAsset(lfs::capture(repo.path(), file)?))
+pub(crate) fn install_asset(repo: &Repository, file: &mut fs::File) -> Result<VerifiedAsset> {
+    Ok(VerifiedAsset(local_assets::capture(repo.path(), file)?))
 }
 
 pub(crate) fn install_asset_bytes(root: &Path, bytes: &[u8]) -> Result<VerifiedAsset> {
     let repo = open(root)?;
-    Ok(VerifiedAsset(lfs::capture_bytes(repo.path(), bytes)?))
+    Ok(VerifiedAsset(local_assets::capture_bytes(
+        repo.path(),
+        bytes,
+    )?))
 }
 
 pub(crate) fn copy_verified_asset(
@@ -108,7 +102,7 @@ pub(crate) fn copy_verified_asset(
     size: u64,
     output: &mut fs::File,
 ) -> Result<()> {
-    lfs::Pointer::from_identity(oid, size)?.copy_verified(repo.path(), output)
+    local_assets::Identity::from_identity(oid, size)?.copy_verified(repo.path(), output)
 }
 
 pub(crate) fn open(root: &Path) -> Result<Repository> {
@@ -235,11 +229,91 @@ pub(crate) fn recover(repo: &Repository, store: &store::Store) -> Result<()> {
             "Git history does not match the acknowledged database head",
         ));
     }
-    database(store.write(git::discard_unprepared_captures))?;
     if let Some(projection) = history::prepare(repo, store)? {
         database(store.write(move |transaction| git::history::install(transaction, &projection)))?;
     }
     Ok(())
+}
+
+struct Built {
+    capture: git::Capture,
+    objects: BTreeMap<String, Option<Oid>>,
+    items: BTreeSet<String>,
+}
+
+/// The dirty sources as one snapshot sees them, written as Git objects.
+/// `None` when nothing is dirty and a checkpoint already exists.
+fn build(
+    repo: &Repository,
+    transaction: &rusqlite::Transaction<'_>,
+    head: Option<Oid>,
+    expected: Option<&str>,
+    packed: &mut super::packing::ObjectWriter<'_, '_>,
+) -> Result<Option<Built>> {
+    let capture = database(git::capture(transaction, expected))?;
+    if capture.paths.is_empty() && head.is_some() {
+        return Ok(None);
+    }
+    let mut objects = BTreeMap::new();
+    if head.is_none() {
+        // Through the writer: while it is open, objects written any other way
+        // stay in memory and are lost.
+        objects.insert(
+            ".gitattributes".to_owned(),
+            Some(packed.blob(repository::ATTRIBUTES)?),
+        );
+        objects.insert(
+            ".gitignore".to_owned(),
+            Some(packed.blob(repository::IGNORE)?),
+        );
+    }
+    let previous = head.map(|id| repo.find_commit(id)?.tree()).transpose()?;
+    let mut items = BTreeSet::new();
+    for (path, _) in &capture.paths {
+        validate_path(path)?;
+        let object = match database(git::captured_source(transaction, path))? {
+            git::CapturedSource::Deleted => None,
+            git::CapturedSource::Json(value) => {
+                Some(packed.blob(&canonical_json::to_vec(&value)?)?)
+            }
+            git::CapturedSource::Text(bytes) => Some(packed.blob(&bytes)?),
+            git::CapturedSource::Asset { oid, size } => {
+                let asset = local_assets::Identity::from_identity(&oid, size)?;
+                let mut bytes = Vec::new();
+                asset.copy_verified(repo.path(), &mut bytes)?;
+                let object = packed.blob(&bytes)?;
+                if let Some(expected) = path.strip_prefix("decision-assets/")
+                    && object.to_string() != expected
+                {
+                    return Err(failure(
+                        "Decision attachment path does not match its Git object",
+                    ));
+                }
+                Some(object)
+            }
+        };
+        let old = if let Some(tree) = &previous {
+            match tree.get_path(Path::new(path)) {
+                Ok(entry) => Some((entry.id(), entry.filemode())),
+                Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        if old == object.map(|oid| (oid, 0o100_644)) {
+            continue;
+        }
+        if let Some(id) = history::owner(path) {
+            items.insert(id.to_owned());
+        }
+        objects.insert(path.clone(), object);
+    }
+    Ok(Some(Built {
+        capture,
+        objects,
+        items,
+    }))
 }
 
 fn commit_checkpoint(
@@ -247,16 +321,13 @@ fn commit_checkpoint(
     head: Option<Oid>,
     tree: Oid,
     device_id: &str,
-    device_name: &str,
 ) -> Result<Oid> {
     let parent = head.map(|oid| repo.find_commit(oid)).transpose()?;
     if let Some(parent) = parent.as_ref().filter(|commit| commit.tree_id() == tree) {
         return Ok(parent.id());
     }
     let signature = git2::Signature::now("Bluink", "local@bluink.invalid")?;
-    let message = format!(
-        "Saved project changes\n\nBluink-Device: {device_id}\nBluink-Device-Name: {device_name}\n"
-    );
+    let message = format!("Saved project changes\n\nBluink-Device: {device_id}\n");
     Ok(repo.commit(
         None,
         &signature,
@@ -272,85 +343,55 @@ pub(super) fn checkpoint_locked(
     repo: &Repository,
     store: &store::Store,
     device_id: &str,
-    device_name: &str,
 ) -> Result<Option<Oid>> {
     recover(repo, store)?;
+    // This device's writing since its last checkpoint joins this one as an
+    // immutable stats record, an ordinary dirty path from here on.
+    database(store.write(|transaction| {
+        store::activity::seal(transaction, jiff::Timestamp::now()).map(|_| ())
+    }))?;
     let head = repository::head(repo)?;
-    let id = Uuid::now_v7().to_string();
     let expected = head.map(|oid| oid.to_string());
-    let now = chrono::Utc::now().timestamp_millis();
-    let capture = database(
-        store.write(move |transaction| git::capture(transaction, &id, expected.as_deref(), now)),
-    )?;
-    let paths = database(store.read(|transaction| git::captured_paths(transaction, &capture.id)))?;
-    if paths.is_empty() && head.is_some() {
-        // No pending sources: remove this empty reservation, preserving history.
-        let id = capture.id;
-        database(store.write(move |transaction| {
-            transaction.execute("DELETE FROM capture WHERE id=?1", [id])?;
-            Ok(())
-        }))?;
-        return Ok(head);
-    }
-    let mut objects = BTreeMap::new();
-    if head.is_none() {
-        objects.insert(
-            ".gitattributes".to_owned(),
-            Some(repo.blob(repository::ATTRIBUTES)?),
-        );
-        objects.insert(
-            ".gitignore".to_owned(),
-            Some(repo.blob(repository::IGNORE)?),
-        );
-    }
     let odb = repo.odb()?;
-    let mut packed = super::packing::ObjectWriter::new(repo, &odb)?;
-    let mut introduced = git::inventory::Pointers::new();
-    for path in paths {
-        validate_path(&path)?;
-        let source = database(
-            store.read(|transaction| git::captured_source(transaction, &capture.id, &path)),
-        )?;
-        let object = match source {
-            git::CapturedSource::Deleted => None,
-            git::CapturedSource::Json(value) => {
-                if path.starts_with("items/") {
-                    for pointer in super::transport::decision_pointers(&value)? {
-                        inventory::add(&mut introduced, &pointer)?;
-                    }
-                }
-                Some(packed.blob(&canonical_json::to_vec(&value)?)?)
-            }
-            git::CapturedSource::Asset { oid, size } => {
-                let pointer = lfs::Pointer::from_identity(&oid, size)?;
-                let source = pointer.verified_path(repo.path())?;
-                if repository::tracked(&path) == Some(repository::Kind::Binary) {
-                    inventory::add(&mut introduced, &pointer)?;
-                    Some(packed.blob(&pointer.bytes())?)
-                } else {
-                    Some(packed.blob(&fs::read(source)?)?)
-                }
-            }
-        };
-        objects.insert(path, object);
-    }
+    let mut packed = super::packing::ObjectWriter::new(repo, &odb, head.is_none())?;
+    // One read snapshot lists the dirty paths and reads each source while its
+    // object is written, so a large first checkpoint is never held in memory
+    // and saves made meanwhile stay dirty for the next one.
+    let built = database(store.read_snapshot(|transaction| {
+        Ok(build(
+            repo,
+            transaction,
+            head,
+            expected.as_deref(),
+            &mut packed,
+        ))
+    }))?;
+    let Some(Built {
+        capture,
+        objects,
+        items,
+    }) = built?
+    else {
+        // The writer redirects this repository's objects to memory until it
+        // finishes, so it must finish even when nothing was written.
+        packed.finish()?;
+        return Ok(head);
+    };
     let tree = repository::changed_tree_recording(repo, head, &objects, &mut |oid| {
         packed.record(oid).map(|_| ())
     })?;
-    let candidate = commit_checkpoint(repo, head, tree, device_id, device_name)?;
+    let candidate = commit_checkpoint(repo, head, tree, device_id)?;
     packed.record(candidate)?;
     packed.finish()?;
     let candidate_text = candidate.to_string();
+    let history = if head == Some(candidate) {
+        None
+    } else {
+        Some(history::commit_facts(&repo.find_commit(candidate)?, items)?)
+    };
     database(store.write(move |transaction| {
-        if head != Some(candidate) {
-            git::inventory::install(
-                transaction,
-                &git::inventory::Commit {
-                    id: candidate_text.clone(),
-                    parents: head.into_iter().map(|id| id.to_string()).collect(),
-                    pointers: introduced,
-                },
-            )?;
+        if let Some(history) = history {
+            git::history::install_commit(transaction, &history)?;
         }
         git::prepare_checkpoint(transaction, &capture, &candidate_text)
     }))?;

@@ -52,18 +52,19 @@ fn successful_writes_are_immediately_visible_across_projections_without_polling(
     let project = TestProject::new("publication-consistency");
     let app = project.application();
     app.initialize_sync().unwrap();
+    let [draft, published] = ["Draft", "Published"].map(|name| create_tag(&app, name));
     let created = execute(
         &app,
         "create_item",
         json!({
-            "meta":{"type":"page","title":"Original"}, "tags":["draft"],
+            "meta":{"type":"page","title":"Original"}, "tags":[draft],
             "content":{"document": {"type":"doc","content":[{"type":"paragraph","attrs":{"labels":["review"]},
                 "content":[{"type":"text","text":"Original paragraph"}]}]}}
         }),
     )
     .unwrap();
     let id = &created["id"];
-    let found = query(&app, &criteria([tag("draft")]));
+    let found = query(&app, &criteria([tag(&draft)]));
     assert_eq!(found["count"], 1);
     assert_eq!(found["items"][0]["version"], created["version"]);
     assert_eq!(
@@ -84,13 +85,14 @@ fn successful_writes_are_immediately_visible_across_projections_without_polling(
         &app,
         "update_item",
         json!({"id":id,"version":created["version"],
-            "meta":{"title":"Published"}, "tags":["published"],
+            "meta":{"title":"Published"},
             "content":{"document": {"type":"doc","content":[{"type":"paragraph"}]}}
         }),
     )
     .unwrap();
-    assert_eq!(query(&app, &criteria([tag("draft")]))["count"], 0);
-    let found = query(&app, &criteria([tag("published")]));
+    execute(&app, "set_item_tags", json!({"id":id,"tags":[published]})).unwrap();
+    assert_eq!(query(&app, &criteria([tag(&draft)]))["count"], 0);
+    let found = query(&app, &criteria([tag(&published)]));
     assert_eq!(found["count"], found["items"].as_array().unwrap().len());
     assert_eq!(found["items"][0]["version"], updated["version"]);
     assert_eq!(
@@ -101,20 +103,21 @@ fn successful_writes_are_immediately_visible_across_projections_without_polling(
         execute(&app, "query_label_passages", json!({"label":"review"})).unwrap()["count"],
         0
     );
-    let facets = execute(&app, "list_facets", json!({"kind":"tag"})).unwrap();
+    let tags = execute(&app, "list_tags", json!({})).unwrap();
     assert!(
-        facets
-            .as_array()
+        tags.as_array()
             .unwrap()
             .iter()
-            .any(|facet| facet["key"] == "published" && facet["usageCount"] == 1)
+            .any(|entry| entry["id"] == published && entry["usageCount"] == 1)
     );
-    execute(&app, "delete_item", json!({"id":id})).unwrap();
+    execute(
+        &app,
+        "update_item_meta",
+        json!({"id":id,"version":updated["version"],"meta":{"state":"archived"}}),
+    )
+    .unwrap();
     assert_eq!(
-        query(
-            &app,
-            &criteria([tag("published"), field("state", "active")])
-        )["count"],
+        query(&app, &criteria([tag(&published), field("state", "active")]))["count"],
         0
     );
     assert_eq!(
@@ -124,7 +127,7 @@ fn successful_writes_are_immediately_visible_across_projections_without_polling(
     assert_eq!(
         query(
             &app,
-            &criteria([tag("published"), field("state", "archived")])
+            &criteria([tag(&published), field("state", "archived")])
         )["count"],
         1
     );

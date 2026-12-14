@@ -8,6 +8,7 @@ mod cli;
 mod commands;
 mod memory;
 mod output;
+mod project;
 mod resources;
 mod server;
 pub(crate) mod session;
@@ -198,50 +199,21 @@ fn start(arguments: &[String], signals: Signals) -> u8 {
     {
         return render_pdf(rest);
     }
-    let invocation = match cli::parse(arguments) {
-        Ok(invocation) => invocation,
-        Err(message) => {
-            output::error(&message);
-            if message.starts_with("Unknown command") {
-                output::line("");
-                cli::overall_help(&resources::version());
-            }
-            return FAILURE;
+    let cli = match cli::parse(arguments, &resources::version()) {
+        Ok(cli) => cli,
+        // Help and version print to stdout and succeed; usage errors print
+        // to stderr with a suggestion and exit with clap's usage code.
+        Err(error) => {
+            let _ = error.print();
+            return u8::try_from(error.exit_code()).unwrap_or(FAILURE);
         }
     };
-    let (command, values, positionals) = match invocation {
-        cli::Invocation::Version => {
-            output::line(&format!("bluink v{}", resources::version()));
-            return SUCCESS;
-        }
-        cli::Invocation::Help(None) => {
-            cli::overall_help(&resources::version());
-            return SUCCESS;
-        }
-        cli::Invocation::Missing => {
-            cli::overall_help(&resources::version());
-            return FAILURE;
-        }
-        cli::Invocation::Help(Some(command)) => {
-            cli::command_help(command, &resources::version());
-            return SUCCESS;
-        }
-        cli::Invocation::Run {
-            command,
-            values,
-            positionals,
-        } => (command, values, positionals),
-    };
-    if command.name == "build-info" {
+    if matches!(cli.command, Some(cli::Command::BuildInfo)) {
         output::line(resources::build_identity());
         return SUCCESS;
     }
     if let Err(error) = crate::diagnostics::configure_native_diagnostics() {
         output::notice(&format!("Native diagnostics are unavailable: {error}"));
-    }
-    // Before any repository opens; synchronization reports a failure itself.
-    if let Err(error) = crate::versioning::transport::register() {
-        output::notice(&format!("Remote synchronization is unavailable: {error}"));
     }
     let runtime = match runtime() {
         Ok(runtime) => runtime,
@@ -262,10 +234,10 @@ fn start(arguments: &[String], signals: Signals) -> u8 {
             }
         }
     }
-    let outcome = if command.name == "server" {
-        server::run(&runtime, &lifecycle, &values)
-    } else {
-        commands::run(&runtime, &lifecycle, command.name, values, positionals)
+    let outcome = match &cli.command {
+        None => server::run(&runtime, &lifecycle, &cli.server),
+        Some(cli::Command::Server(server)) => server::run(&runtime, &lifecycle, server),
+        Some(command) => commands::run(&runtime, &lifecycle, command),
     };
     let drained = crate::diagnostics::shutdown_native_diagnostics();
     let finished = outcome.finish(&runtime);

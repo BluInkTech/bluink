@@ -4,24 +4,19 @@
 use git2::{Oid, Repository};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::File,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs::File, path::Path};
 
 use super::{DIRECTORY, initialize, open};
 use crate::{
-    store::io::{self, LockMode},
-    versioning::{Result, failure, lfs, repository, transport},
+    store::io,
+    versioning::{Result, failure, local_assets, repository},
 };
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HistoryCopy {
     pub(crate) git_objects: usize,
-    pub(crate) lfs_objects: usize,
-    pub(crate) unavailable_history: Vec<String>,
+    pub(crate) local_assets: usize,
 }
 
 fn sql<T>(value: rusqlite::Result<T>) -> Result<T> {
@@ -45,7 +40,7 @@ pub(crate) fn copy_pinned_history(
         return Err(failure("Backup history destination already exists"));
     }
     let from = open(source)?;
-    let _lease = io::lock_file(&from.path().join("bluink.lock"), LockMode::Exclusive)
+    let _lease = io::lock_file(&from.path().join("bluink.lock"))
         .map_err(|error| failure(format!("{error:#}")))?;
     initialize(destination)?;
     let to = open(destination)?;
@@ -59,12 +54,7 @@ pub(crate) fn copy_pinned_history(
             references.insert(reference.name()?.to_owned(), oid);
         }
     }
-    let mut report = HistoryCopy {
-        git_objects,
-        lfs_objects: 0,
-        unavailable_history: Vec::new(),
-    };
-    copy_attachments(&from, &to, snapshot, &references, &mut report)?;
+    let local_assets = copy_attachments(&from, &to, snapshot)?;
     // Ref publication follows object verification; no destination is published to
     // the user until its caller verifies and atomically publishes the full backup.
     for (name, oid) in references {
@@ -75,7 +65,10 @@ pub(crate) fn copy_pinned_history(
         to.remote("origin", remote.url()?)?;
     }
     verify_project(&to, snapshot)?;
-    Ok(report)
+    Ok(HistoryCopy {
+        git_objects,
+        local_assets,
+    })
 }
 
 fn snapshot_refs(snapshot: &Connection) -> Result<BTreeMap<String, Oid>> {
@@ -105,82 +98,26 @@ fn snapshot_refs(snapshot: &Connection) -> Result<BTreeMap<String, Oid>> {
     Ok(references)
 }
 
-fn copy_attachments(
-    from: &Repository,
-    to: &Repository,
-    snapshot: &Connection,
-    references: &BTreeMap<String, Oid>,
-    report: &mut HistoryCopy,
-) -> Result<()> {
-    let heads = references
-        .values()
-        .copied()
-        .filter(|oid| {
-            from.find_object(*oid, None)
-                .and_then(|object| object.peel_to_commit())
-                .is_ok()
-        })
-        .collect::<Vec<_>>();
-    let available = match super::inventory::from_snapshot(from, snapshot, &heads)? {
-        Some(pointers) => pointers,
-        None => transport::local_inventory(from, &heads)?,
-    };
-    let mut pointers = available
-        .into_iter()
-        .map(|pointer| (pointer.identity().0.to_owned(), pointer))
-        .collect::<BTreeMap<_, _>>();
-    let mut required = BTreeSet::new();
+fn copy_attachments(from: &Repository, to: &Repository, snapshot: &Connection) -> Result<usize> {
+    let mut copied = 0;
     let mut assets = sql(snapshot.prepare(
-        "SELECT a.oid,a.size,a.local_available,
-        EXISTS(SELECT 1 FROM asset_path p WHERE p.oid=a.oid) OR
-        EXISTS(SELECT 1 FROM capture_item c WHERE c.object_oid=a.oid) OR
-        EXISTS(SELECT 1 FROM object_pin p WHERE p.object_kind='lfs' AND p.object_id=a.oid)
-        FROM asset a",
+        "SELECT oid,size FROM asset WHERE EXISTS(SELECT 1 FROM asset_path WHERE asset_path.oid=asset.oid)
+         OR EXISTS(SELECT 1 FROM object_pin WHERE object_id=asset.oid AND object_kind='asset' AND owner_kind='staged-image')",
     ))?;
     for row in sql(assets.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, bool>(2)?,
-            row.get::<_, bool>(3)?,
-        ))
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     }))? {
-        let (oid, size, available, pinned) = sql(row)?;
-        if available || pinned {
-            required.insert(oid.clone());
-        }
-        pointers.insert(
-            oid.clone(),
-            lfs::Pointer::from_identity(
-                &oid,
-                u64::try_from(size).map_err(|_| failure("Invalid backup attachment size"))?,
-            )?,
-        );
+        let (oid, size) = sql(row)?;
+        let size = u64::try_from(size).map_err(|_| failure("Invalid backup attachment size"))?;
+        let asset = local_assets::Identity::from_identity(&oid, size)?;
+        local_assets::receive(
+            to.path(),
+            &asset,
+            &mut File::open(asset.stored_path(from.path())?)?,
+        )?;
+        copied += 1;
     }
-    let mut pinned =
-        sql(snapshot.prepare("SELECT object_id FROM object_pin WHERE object_kind='lfs'"))?;
-    for oid in sql(pinned.query_map([], |row| row.get::<_, String>(0)))? {
-        let oid = sql(oid)?;
-        if !pointers.contains_key(&oid) {
-            return Err(failure(format!(
-                "Pinned attachment metadata is missing: {oid}"
-            )));
-        }
-        required.insert(oid);
-    }
-    for (oid, pointer) in pointers {
-        if let Some(path) = pointer.available_path(from.path())? {
-            lfs::receive(to.path(), &pointer, &mut File::open(path)?)?;
-            report.lfs_objects += 1;
-        } else if required.contains(&oid) {
-            return Err(failure(format!(
-                "Required backup attachment is missing: {oid}"
-            )));
-        } else {
-            report.unavailable_history.push(oid);
-        }
-    }
-    Ok(())
+    Ok(copied)
 }
 
 fn verify_project(to: &Repository, snapshot: &Connection) -> Result<()> {

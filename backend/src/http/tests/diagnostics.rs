@@ -105,7 +105,7 @@ fn capture_child() {
         }
     }
     let db = rusqlite::Connection::open(f.root.path().join(crate::store::DATABASE_NAME)).unwrap();
-    db.execute_batch("ALTER TABLE body RENAME TO damaged_body")
+    db.execute_batch("ALTER TABLE item_body RENAME TO damaged_body")
         .unwrap();
     call(
         &f,
@@ -114,7 +114,7 @@ fn capture_child() {
         &json!({"id":item["id"]}).to_string(),
         "POST",
     );
-    db.execute_batch("ALTER TABLE damaged_body RENAME TO body")
+    db.execute_batch("ALTER TABLE damaged_body RENAME TO item_body")
         .unwrap();
     drop(db);
     stop_preserving_shared_sink(&f, &mut expected, address);
@@ -253,6 +253,7 @@ fn capture(threshold: &str) {
             "worker_queue_ms",
             "admission_ms",
             "sqlite_queue_ms",
+            "sqlite_reader_ms",
             "sqlite_begin_ms",
             "sqlite_write_ms",
             "execute_ms",

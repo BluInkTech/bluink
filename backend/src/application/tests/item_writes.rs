@@ -46,38 +46,53 @@ fn assembles_and_commits_input_under_the_revision_lock() {
     create_project_config(&root, config).unwrap();
     crate::domain::test_support::seed_fixture_snippets(&root);
     crate::domain::project::properties::initialize(&root).unwrap();
+    let [astronomy, physics] = ["Astronomy", "Physics"].map(|name| {
+        write_item_input(
+            &root,
+            serde_json::json!({"meta": {"type": "tag"}, "content": {"name": name}}),
+            None,
+            "2026-09-28",
+        )
+        .unwrap()["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
     let id = uuid::Uuid::now_v7().to_string();
     let input = serde_json::json!({
         "id": id,
         "meta": {"type": "page", "title": "First"},
         "content": {"document": {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Two words"}]}]}},
-        "tags": ["astronomy", "astronomy"]
+        "tags": [astronomy, astronomy]
     });
     let first = write_item_input(&root, input.clone(), None, "2026-09-28").unwrap();
     assert_eq!(first["item"]["analytics"]["current"]["wordCount"], 2);
-    assert_eq!(first["item"]["tags"], serde_json::json!(["astronomy"]));
+    assert_eq!(first["item"]["tags"], serde_json::json!([astronomy]));
     assert!(first["item"]["content"]["document"]["content"][0]["attrs"]["id"].is_string());
-    assert_eq!(
-        read_project_item(&root, &id).unwrap().unwrap(),
-        first["item"]
-    );
+    // The response shows the tags beside the item, which never holds them.
+    let mut stored = first["item"].clone();
+    stored.as_object_mut().unwrap().remove("tags");
+    assert_eq!(read_project_item(&root, &id).unwrap().unwrap(), stored);
     let revision = first["item"]["revision"].as_str().unwrap();
     let mut changed = input;
+    changed.as_object_mut().unwrap().remove("tags");
     changed["meta"]["title"] = serde_json::json!("Second");
     let second = write_item_input(&root, changed.clone(), Some(revision), "2026-09-28").unwrap();
     assert_eq!(second["item"]["createdAt"], first["item"]["createdAt"]);
     assert_eq!(second["item"]["meta"]["title"], "Second");
-    let patch = serde_json::json!({"id": id, "meta": {}, "tags": ["physics"]});
-    let patched = write_item_input(
-        &root,
-        patch,
-        second["item"]["revision"].as_str(),
-        "2026-09-28",
-    )
-    .unwrap();
-    assert_eq!(patched["item"]["content"], second["item"]["content"]);
-    assert_eq!(patched["item"]["meta"], second["item"]["meta"]);
-    assert_eq!(patched["item"]["tags"], serde_json::json!(["physics"]));
+    assert_eq!(second["item"]["tags"], serde_json::json!([astronomy]));
+    // A replacement never changes tags; they are set beside the item.
+    let patch = serde_json::json!({"id": id, "meta": {}, "tags": [physics]});
+    assert!(
+        write_item_input(
+            &root,
+            patch,
+            second["item"]["revision"].as_str(),
+            "2026-09-28",
+        )
+        .unwrap_err()
+        .contains("set_item_tags")
+    );
     assert!(
         write_item_input(&root, changed, Some(revision), "2026-09-28")
             .unwrap_err()
@@ -218,13 +233,14 @@ fn rejects_stale_writes_and_snapshots_changed_content() {
         .unwrap()
         .read(|tx| {
             Ok(tx.query_row::<i64, _, _>(
-                "SELECT count(*) FROM revision r JOIN entity e ON e.id=r.item_id WHERE e.uuid=?1",
+                "SELECT count(*) FROM revision_hash r JOIN entity e ON e.id=r.item_id WHERE e.uuid=?1",
                 [&id],
                 |row| row.get(0),
             )?)
         })
         .unwrap();
-    assert_eq!(count, 1);
+    // The first and the accepted revision; the refused write recorded nothing.
+    assert_eq!(count, 2);
     temporary.close().unwrap();
 }
 
@@ -256,40 +272,6 @@ fn checks_property_declarations_before_an_item_is_committed() {
     let id = item["id"].as_str().unwrap();
     assert!(read_project_item(&root, id).unwrap().is_none());
     item["meta"]["workflow"] = serde_json::json!("draft");
-    write_project_item(&root, &item, None, "2026-09-28").unwrap();
-    temporary.close().unwrap();
-}
-
-#[test]
-fn checks_new_pin_targets_in_the_item_transaction() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().join("project");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-fixtures/pdf-project");
-    let config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(fixture.join("bluink.json")).unwrap()).unwrap();
-    create_project_config(&root, config).unwrap();
-    crate::domain::test_support::seed_fixture_snippets(&root);
-    crate::domain::project::properties::initialize(&root).unwrap();
-    let mut item: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fixture.join("items/be/01a0e2a0-0000-7000-8000-000000000001.json")).unwrap(),
-    )
-    .unwrap();
-    let missing_scope = "01a0e2a7-d131-792d-a0bd-26a49033486e";
-    item["pins"] = serde_json::json!([missing_scope]);
-    assert!(
-        write_project_item(&root, &item, None, "2026-09-28")
-            .unwrap_err()
-            .contains("active workspace")
-    );
-    let mut scope = item.clone();
-    let scope_id = "01a0e2a7-d131-792d-a0bd-26a49033486f";
-    scope["id"] = serde_json::json!(scope_id);
-    scope["revision"] = serde_json::json!(uuid::Uuid::now_v7().to_string());
-    scope["meta"]["type"] = serde_json::json!("workspace");
-    scope["content"] = crate::domain::project::workspace::initial_content();
-    scope.as_object_mut().unwrap().remove("pins");
-    write_project_item(&root, &scope, None, "2026-09-28").unwrap();
-    item["pins"] = serde_json::json!([scope_id]);
     write_project_item(&root, &item, None, "2026-09-28").unwrap();
     temporary.close().unwrap();
 }

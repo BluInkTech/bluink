@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
-//! Package-file decisions carry canonical bytes as strings (including LFS
-//! pointers). The package coordinator validates and publishes their whole tree.
+//! Package-file decisions carry text or the Git object ID of a binary alternative.
+//! The package coordinator validates and publishes their whole tree.
 use super::*;
 use crate::domain::merge::model::{Alternative, Context, stable_id};
 
@@ -80,7 +80,7 @@ impl FileDecision {
             if !matches!(self.scope, FileScope::Json { .. })
                 && matches!(fragment, Fragment::Present(value) if !value.is_string())
             {
-                return Err("File alternatives must contain text or an LFS pointer".into());
+                return Err("File alternatives must contain text or a Git object ID".into());
             }
             if matches!(self.scope, FileScope::Text { .. })
                 && matches!(fragment,Fragment::Present(value) if value.as_str()==Some(""))

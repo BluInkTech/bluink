@@ -74,10 +74,13 @@ fn project() -> Project {
             .write(move |tx| mutations::apply(tx, &changes, &[], None))
             .unwrap();
     }
-    let head =
-        crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Benchmark")
-            .unwrap()
-            .unwrap();
+    let head = crate::versioning::test_support::checkpoint(
+        root.path(),
+        &store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     let repo = checkpoints::open(root.path()).unwrap();
     Project {
         root,
@@ -255,8 +258,7 @@ fn measure_live_sync_with_contending_autosaves() {
         project.head = crate::versioning::test_support::checkpoint(
             project.root.path(),
             &project.store,
-            "device",
-            "Benchmark",
+            "00000000-0000-7000-8000-000000000001",
         )
         .unwrap()
         .unwrap();

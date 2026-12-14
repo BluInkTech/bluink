@@ -3,27 +3,15 @@
 
 //! Durable transaction notifications, independent of browser or process lifetime.
 
-use crate::store::changes::{ReadChangesRequest, ReadChangesResult};
+use crate::store::changes::{ChangeCursor, ReadChangesRequest, ReadChangesResult};
 impl super::Application {
-    pub(crate) fn renew_editor_base(
+    /// Wake-ups for a browser's change feed. They carry only the newest head;
+    /// the browser still reads every change through `read_changes`.
+    pub(crate) fn subscribe_changes(
         &self,
-        request: RenewEditorBaseRequest,
-    ) -> super::error::Result<EditorBaseLease> {
+    ) -> super::error::Result<tokio::sync::watch::Receiver<ChangeCursor>> {
         let _operation = self.begin_operation()?;
-        for id in [&request.id, &request.revision, &request.lease_id] {
-            crate::domain::project::identity::ItemId::try_from(id.as_str())
-                .map_err(super::error::invalid_request)?;
-        }
-        let retained = self.database()?.write(move |tx| {
-            crate::store::maintenance::renew_editor_base(
-                tx,
-                &request.lease_id,
-                &request.id,
-                &request.revision,
-                chrono::Utc::now().timestamp_millis(),
-            )
-        })?;
-        Ok(EditorBaseLease { retained })
+        Ok(self.database()?.subscribe_changes())
     }
 
     pub(crate) fn read_changes(
@@ -36,19 +24,4 @@ impl super::Application {
             .read_changes(cursor.as_ref())
             .map_err(Into::into)
     }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub(crate) struct RenewEditorBaseRequest {
-    lease_id: String,
-    id: String,
-    revision: String,
-}
-
-#[derive(Debug, serde::Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub(crate) struct EditorBaseLease {
-    retained: bool,
 }

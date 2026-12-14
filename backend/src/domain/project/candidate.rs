@@ -11,6 +11,7 @@ use crate::domain::project::{
     snippets, task,
     types::{ItemState, ItemType},
 };
+use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 )]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NamedKind {
-    Tag,
     Label,
     Property,
     Snippet,
@@ -28,7 +28,6 @@ pub(crate) enum NamedKind {
 impl NamedKind {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Tag => "tag",
             Self::Label => "label",
             Self::Property => "property",
             Self::Snippet => "snippet",
@@ -36,7 +35,6 @@ impl NamedKind {
     }
     pub(crate) fn parse(kind: &str) -> Option<Self> {
         match kind {
-            "tag" => Some(Self::Tag),
             "label" => Some(Self::Label),
             "property" => Some(Self::Property),
             "snippet" => Some(Self::Snippet),
@@ -68,6 +66,20 @@ impl Dependency {
             Self::Item(id) => id.clone(),
         }
     }
+    /// The type of the declaration this dependency needs active, if it names one.
+    pub(crate) const fn declaration_type(&self) -> Option<&'static str> {
+        match self {
+            Self::Named { kind, .. } => Some(kind.as_str()),
+            Self::Item(_) => None,
+        }
+    }
+    /// How messages name the dependency: a declaration's key or an item's ID.
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Named { key, .. } => key,
+            Self::Item(id) => id,
+        }
+    }
 }
 
 /// Identifies the affected field's owner and its constraint, so the next merge
@@ -95,22 +107,60 @@ struct Target {
 pub(crate) struct Catalogue {
     targets: BTreeMap<String, Target>,
     declarations: BTreeMap<String, ValidatedDeclaration>,
+    /// Active All notes folders observed with their content.
+    all_notes: BTreeSet<String>,
+}
+
+/// What the catalogue keeps of one validated item.
+struct Observed {
+    kind: ItemType,
+    state: ItemState,
+    all_notes: bool,
+    declaration: Option<(String, ValidatedDeclaration)>,
+}
+
+/// Validates one item on its own and keeps what the catalogue needs of it.
+fn observed(id: &str, value: &Value) -> Result<Observed, String> {
+    item::validate_item(value, id)?;
+    let envelope = ItemEnvelope::read(value, id)?;
+    let active = envelope.state == ItemState::Active;
+    let declaration = if envelope.kind == ItemType::Property && active {
+        let key = envelope.content["key"]
+            .as_str()
+            .ok_or("Property has no key")?;
+        Some((
+            key.to_owned(),
+            ValidatedDeclaration::read(envelope.content)?,
+        ))
+    } else {
+        None
+    };
+    Ok(Observed {
+        kind: envelope.kind,
+        state: envelope.state,
+        all_notes: envelope.kind == ItemType::SmartFolder
+            && active
+            && envelope.content.get("builtin").is_some(),
+        declaration,
+    })
 }
 
 impl Catalogue {
     pub(crate) fn observe(&mut self, id: &str, value: &Value) -> Result<(), String> {
-        item::validate_item(value, id)?;
-        let envelope = ItemEnvelope::read(value, id)?;
-        let declaration =
-            if envelope.kind == ItemType::Property && envelope.state == ItemState::Active {
-                let key = envelope.content["key"]
-                    .as_str()
-                    .ok_or("Property has no key")?;
-                Some((key, ValidatedDeclaration::read(envelope.content)?))
-            } else {
-                None
-            };
-        self.observe_summary(id, envelope.kind, envelope.state, declaration)
+        self.add(id, observed(id, value)?)
+    }
+
+    fn add(&mut self, id: &str, observed: Observed) -> Result<(), String> {
+        if observed.all_notes {
+            self.all_notes.insert(id.to_owned());
+        }
+        let (key, declaration) = observed.declaration.unzip();
+        self.observe_summary(
+            id,
+            observed.kind,
+            observed.state,
+            key.as_deref().zip(declaration),
+        )
     }
 
     /// Database snapshots already contain validated canonical items. Relationships
@@ -132,19 +182,14 @@ impl Catalogue {
         Ok(())
     }
 
-    pub(crate) fn default_workspace(&self, config: &Value) -> Result<Option<Violation>, String> {
-        // Both entry points validate the configuration before loading records.
-        let id = config["defaultWorkspaceId"]
-            .as_str()
-            .ok_or("Project has no default workspace")?;
-        Ok((!self.targets.get(id).is_some_and(|target| {
-            target.kind == ItemType::Workspace && target.state == ItemState::Active
-        }))
-        .then(|| Violation {
-            owner: "bluink.json".into(),
-            dependency: Dependency::Item(id.to_owned()),
-            message: "The default must be an active workspace.".into(),
-        }))
+    /// A complete candidate has exactly one active All notes folder. The
+    /// start page needs no check: a missing one falls back to All notes.
+    pub(crate) fn all_notes(&self) -> Result<(), String> {
+        if self.all_notes.len() == 1 {
+            Ok(())
+        } else {
+            Err("A project needs exactly one active All notes folder.".into())
+        }
     }
 
     pub(crate) fn check(&self, value: &Value) -> Result<Vec<Violation>, String> {
@@ -185,7 +230,8 @@ impl Catalogue {
 }
 
 /// Forward references whose canonical targets the relationship checker reads.
-/// Free metadata/tags/labels remain valid when no declaration has ever existed.
+/// Free metadata and labels remain valid when no declaration has ever existed.
+/// Tags are edges beside items, kept as references whatever their record.
 pub(crate) fn dependencies(value: &Value) -> Result<BTreeSet<Dependency>, String> {
     let mut result = BTreeSet::new();
     for (key, value) in value["meta"]
@@ -196,21 +242,10 @@ pub(crate) fn dependencies(value: &Value) -> Result<BTreeSet<Dependency>, String
             result.insert(Dependency::named(NamedKind::Property, key));
         }
     }
-    for tag in value["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    if value["meta"]["type"] == "dashboard"
+        && let Some(folder) = value["content"]["folderId"].as_str()
     {
-        result.insert(Dependency::named(NamedKind::Tag, tag));
-    }
-    for pin in value["pins"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        result.insert(Dependency::Item(pin.to_owned()));
+        result.insert(Dependency::Item(folder.to_owned()));
     }
     if value["meta"]["type"] == "task"
         && let Some(owner) = value["content"]["noteId"].as_str()
@@ -254,26 +289,53 @@ pub(crate) fn publication_targets(value: &Value) -> BTreeSet<String> {
     result
 }
 
+/// Items read together, so a caller can parse a batch in parallel while only
+/// one batch of documents is held at a time.
+pub(crate) const VALIDATION_BATCH: usize = 128;
+
 /// The source must be an immutable snapshot. Two passes retain only identities,
 /// states and property declarations, never all page documents at once.
+/// `read` returns a batch's items in the order asked; `first` is true on the
+/// pass that collects identities, where a caller may check each item too.
 pub(crate) fn validate<'a>(
     config: &Value,
-    ids: impl Iterator<Item = &'a str> + Clone,
-    mut read: impl FnMut(&str) -> Result<Value, String>,
+    ids: &[&'a str],
+    mut read: impl FnMut(&[&'a str], bool) -> Result<Vec<Value>, String>,
 ) -> Result<(), String> {
     config::parse_project_config(&serde_json::to_vec(config).map_err(|error| error.to_string())?)?;
+    let mut read = |batch: &[&'a str], first| {
+        let values = read(batch, first)?;
+        if values.len() == batch.len() {
+            Ok(values)
+        } else {
+            Err("A candidate read returned the wrong number of items".to_owned())
+        }
+    };
+    // Items are checked in parallel within a batch and reported in order, so
+    // the first problem found is the same however the work is split.
     let mut catalogue = Catalogue::default();
-    for id in ids.clone() {
-        let value = read(id)?;
-        catalogue.observe(id, &value)?;
+    for batch in ids.chunks(VALIDATION_BATCH) {
+        let values = read(batch, true)?;
+        // Consuming the values frees each parsed item on its worker.
+        let observed = values
+            .into_par_iter()
+            .zip(batch)
+            .map(|(value, id)| observed(id, &value))
+            .collect::<Vec<_>>();
+        for (id, observed) in batch.iter().zip(observed) {
+            catalogue.add(id, observed?)?;
+        }
     }
-    if let Some(issue) = catalogue.default_workspace(config)? {
-        return Err(issue.to_string());
-    }
-    for id in ids {
-        let value = read(id)?;
-        if let Some(issue) = catalogue.check(&value)?.first() {
-            return Err(issue.to_string());
+    catalogue.all_notes()?;
+    for batch in ids.chunks(VALIDATION_BATCH) {
+        let issues = read(batch, false)?
+            .into_par_iter()
+            .map(|value| catalogue.check(&value))
+            .collect::<Vec<_>>();
+        for issues in issues {
+            if let Some(issue) = issues?.first() {
+                return Err(issue.to_string());
+            }
         }
     }
     Ok(())
@@ -305,18 +367,25 @@ fn validate_relationships<'a>(
             fail(Dependency::named(NamedKind::Property, key), message);
         }
     }
-    // Existing memberships survive workspace archival. Only a newly added pin
-    // requires an active workspace; restoring history must retain that policy.
-    for pin in item["pins"].as_array().into_iter().flatten() {
-        let id = pin.as_str().ok_or("Pins must be item IDs")?;
-        if !items
-            .get(id)
-            .is_some_and(|item| item.kind == ItemType::Workspace)
-        {
-            fail(
-                Dependency::Item(id.to_owned()),
-                "Pins must target an existing workspace.".into(),
-            );
+    // A dashboard is inside a smart folder, which is active while it is.
+    if item["meta"]["type"] == "dashboard" {
+        let id = item["content"]["folderId"]
+            .as_str()
+            .ok_or("A dashboard needs its smart folder")?;
+        let message = match items.get(id) {
+            Some(folder) if folder.kind != ItemType::SmartFolder => {
+                Some("A dashboard must be inside a smart folder.")
+            }
+            Some(folder)
+                if folder.state != ItemState::Active && item["meta"]["state"] == "active" =>
+            {
+                Some("An active dashboard needs an active smart folder.")
+            }
+            Some(_) => None,
+            None => Some("A dashboard's smart folder does not exist."),
+        };
+        if let Some(message) = message {
+            fail(Dependency::Item(id.to_owned()), message.into());
         }
     }
     if item["meta"]["type"] == "task" {
@@ -362,8 +431,8 @@ fn validate_relationships<'a>(
             );
         }
     }
-    // Workspace template offers and authored note links
-    // can outlive their targets today. Canonical validation checks their shape;
+    // Folder templates, the start page, dashboard widget targets and authored note links
+    // can outlive their targets. Canonical validation checks their shape;
     // export/open preflight keeps reporting unavailable targets after a restore.
     Ok(issues)
 }
@@ -375,8 +444,9 @@ mod tests {
     use serde_json::json;
 
     fn validate(config: &Value, items: &BTreeMap<String, Value>) -> Result<(), String> {
-        super::validate(config, items.keys().map(String::as_str), |id| {
-            Ok(items[id].clone())
+        let ids = items.keys().map(String::as_str).collect::<Vec<_>>();
+        super::validate(config, &ids, |batch, _| {
+            Ok(batch.iter().map(|id| items[*id].clone()).collect())
         })
     }
 
@@ -417,11 +487,55 @@ mod tests {
         assert!(validate(&config, &items).unwrap_err().contains("number"));
         items.get_mut(&id).unwrap()["meta"]["priority"] = json!(7);
         validate(&config, &items).unwrap();
-        items.remove(config["defaultWorkspaceId"].as_str().unwrap());
+        // The start page may go; All notes may not.
+        items.remove(config["startPage"]["id"].as_str().unwrap());
+        validate(&config, &items).unwrap();
+        let all_notes = items
+            .iter()
+            .find(|(_, item)| item["content"]["builtin"] == "all_notes")
+            .map(|(id, _)| id.clone())
+            .unwrap();
+        let folder = items.remove(&all_notes).unwrap();
+        let dashboards: Vec<String> = items
+            .iter()
+            .filter(|(_, item)| item["content"]["folderId"] == folder["id"])
+            .map(|(id, _)| id.clone())
+            .collect();
+        for dashboard in &dashboards {
+            items.remove(dashboard);
+        }
+        assert!(validate(&config, &items).unwrap_err().contains("All notes"));
+    }
+
+    #[test]
+    fn dashboards_need_their_smart_folder_active_while_they_are() {
+        let (config, mut items) = project();
+        let empty = json!({"version":1,"clauses":[],"sort":[]});
+        let folder = assemble_item(&json!({"meta":{"type":"smart_folder","title":"Drafts"},"content":{"query":empty,"position":"r"}}), None, "UTC").unwrap();
+        let folder_id = insert(&mut items, folder);
+        let dashboard = assemble_item(&json!({"meta":{"type":"dashboard","title":"Review"},"content":{"folderId":folder_id,"position":"i","widgets":[]}}), None, "UTC").unwrap();
+        let dashboard_id = insert(&mut items, dashboard);
+        validate(&config, &items).unwrap();
+        items.get_mut(&folder_id).unwrap()["meta"]["state"] = json!("archived");
         assert!(
             validate(&config, &items)
                 .unwrap_err()
-                .contains("active workspace")
+                .contains("active smart folder")
+        );
+        items.get_mut(&dashboard_id).unwrap()["meta"]["state"] = json!("archived");
+        validate(&config, &items).unwrap();
+        items.remove(&folder_id);
+        assert!(
+            validate(&config, &items)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        let page = insert(&mut items, page());
+        items.get_mut(&dashboard_id).unwrap()["content"]["folderId"] = json!(page);
+        assert!(
+            validate(&config, &items)
+                .unwrap_err()
+                .contains("inside a smart folder")
         );
     }
 
@@ -446,20 +560,17 @@ mod tests {
     }
 
     #[test]
-    fn snippet_and_pin_checks_use_overlay_targets_instead_of_live_files() {
+    fn snippet_checks_use_overlay_targets_instead_of_live_files() {
         let (config, mut items) = project();
         let snippet_id = named_items::id("snippet", "reference");
         let snippet = assemble_item(&json!({"id":snippet_id,"meta":{"type":"snippet"},"content":{"key":"reference","paragraph":{"type":"paragraph"}}}), None, "UTC").unwrap();
         insert(&mut items, snippet);
-        let note = assemble_item(&json!({"meta":{"type":"page"},"pins":[config["defaultWorkspaceId"]],"content":{"document":{"type":"doc","content":[{"type":"embed","attrs":{"snippetId":"reference"}}]}}}), None, "UTC").unwrap();
-        let note_id = insert(&mut items, note);
+        let note = assemble_item(&json!({"meta":{"type":"page"},"content":{"document":{"type":"doc","content":[{"type":"embed","attrs":{"snippetId":"reference"}}]}}}), None, "UTC").unwrap();
+        insert(&mut items, note);
         validate(&config, &items).unwrap();
         items.get_mut(&snippet_id).unwrap()["meta"]["state"] = json!("archived");
         assert!(validate(&config, &items).unwrap_err().contains("archived"));
         items.get_mut(&snippet_id).unwrap()["meta"]["state"] = json!("active");
-        items.get_mut(&note_id).unwrap()["pins"] = json!([snippet_id]);
-        assert!(validate(&config, &items).unwrap_err().contains("workspace"));
-        items.get_mut(&note_id).unwrap()["pins"] = json!([config["defaultWorkspaceId"]]);
         let mut wrong_target = page();
         wrong_target["id"] = json!(snippet_id);
         items.insert(snippet_id, wrong_target);
@@ -468,5 +579,56 @@ mod tests {
                 .unwrap_err()
                 .contains("snippet item")
         );
+    }
+
+    /// The demo generator's portable output must stay a project this backend
+    /// accepts, so the two never drift apart.
+    #[test]
+    fn the_demo_parity_project_is_a_valid_candidate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../demo-data-generator/fixtures/parity/expected");
+        // The demo generator is private: the public source has no generator
+        // to drift from, so there is nothing to check there.
+        if !root.exists() {
+            return;
+        }
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(root.join("bluink.json")).unwrap()).unwrap();
+        let mut items = BTreeMap::new();
+        for bucket in std::fs::read_dir(root.join("items")).unwrap() {
+            for file in std::fs::read_dir(bucket.unwrap().path()).unwrap() {
+                let item: Value =
+                    serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+                insert(&mut items, item);
+            }
+        }
+        validate(&config, &items).unwrap();
+        assert_eq!(config["startPage"]["kind"], "dashboard");
+        let start = &items[config["startPage"]["id"].as_str().unwrap()];
+        assert_eq!(start["meta"]["type"], "dashboard");
+        assert_eq!(start["meta"]["title"], "Today");
+        let all_notes = items
+            .values()
+            .find(|item| item["content"]["builtin"] == "all_notes")
+            .unwrap();
+        assert_eq!(start["content"]["folderId"], all_notes["id"]);
+        assert!(items.values().all(|item| item["meta"]["type"] != "view"));
+        // Every folder opens on a dashboard inside it, and every dashboard is
+        // inside a folder.
+        for item in items.values() {
+            match item["meta"]["type"].as_str() {
+                Some("smart_folder") => {
+                    assert!(item["content"].get("layout").is_none());
+                    let default = &items[item["content"]["defaultDashboardId"].as_str().unwrap()];
+                    assert_eq!(default["meta"]["type"], "dashboard");
+                    assert_eq!(default["content"]["folderId"], item["id"]);
+                }
+                Some("dashboard") => {
+                    let folder = &items[item["content"]["folderId"].as_str().unwrap()];
+                    assert_eq!(folder["meta"]["type"], "smart_folder");
+                }
+                _ => {}
+            }
+        }
     }
 }

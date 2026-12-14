@@ -29,8 +29,8 @@ pub(crate) fn validate(
             dependencies.insert(Dependency::named(NamedKind::Property, key));
         }
     }
-    for key in &document.pins {
-        dependencies.insert(Dependency::Item(key.clone()));
+    if let Some(folder) = &document.folder {
+        dependencies.insert(Dependency::Item(folder.clone()));
     }
     for key in document
         .snippet_citation_targets
@@ -52,14 +52,14 @@ pub(crate) fn validate_dependencies(
     dependencies: &BTreeSet<Dependency>,
 ) -> Result<()> {
     let mut catalogue = Catalogue::default();
-    // Free tags and labels have no target state for the catalogue to check.
+    // Labels have no target state for the catalogue to check.
     let ids: BTreeSet<_> = dependencies
         .iter()
         .filter(|dependency| {
             !matches!(
                 dependency,
                 Dependency::Named {
-                    kind: NamedKind::Tag | NamedKind::Label,
+                    kind: NamedKind::Label,
                     ..
                 }
             )
@@ -71,7 +71,7 @@ pub(crate) fn validate_dependencies(
             let kind: ItemType = serde_json::from_value(header.value["meta"]["type"].clone())?;
             let state: ItemState = serde_json::from_value(header.value["meta"]["state"].clone())?;
             let content = if kind == ItemType::Property && state == ItemState::Active {
-                Some(body::read(transaction, header.body)?)
+                Some(body::read(transaction, header.id)?)
             } else {
                 None
             };
@@ -113,7 +113,6 @@ pub(crate) fn used(transaction: &Transaction<'_>, kind: NamedKind, key: &str) ->
     }
     let target = crate::domain::project::named_items::id(kind.as_str(), key);
     let (first, second) = match kind {
-        NamedKind::Tag => ("tag", "tag"),
         NamedKind::Label => ("label", "label"),
         NamedKind::Snippet => ("snippet_citation", "snippet_embed"),
         NamedKind::Property => {
@@ -122,11 +121,20 @@ pub(crate) fn used(transaction: &Transaction<'_>, kind: NamedKind, key: &str) ->
             ));
         }
     };
-    let documents_only = kind != NamedKind::Tag;
     let active_only = !kind.protect_archived_owners();
     Ok(transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM entity e JOIN relation r ON r.target_id=e.id JOIN item i ON i.id=r.source_id
-         WHERE e.uuid=?1 AND r.kind IN (?2,?3) AND (?4=0 OR i.state='active') AND (?5=0 OR i.type IN ('page','template')))",
-        params![target,first,second,active_only,documents_only],|row|row.get(0),
+         WHERE e.uuid=?1 AND r.kind IN (?2,?3) AND (?4=0 OR i.state='active') AND i.type IN ('page','template'))",
+        params![target,first,second,active_only],|row|row.get(0),
+    )?)
+}
+
+/// Whether any active item carries the tag with this ID.
+pub(crate) fn tag_used(transaction: &Transaction<'_>, id: &str) -> Result<bool> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM entity e JOIN relation r ON r.target_id=e.id JOIN item i ON i.id=r.source_id
+         WHERE e.uuid=?1 AND r.kind='tag' AND i.state='active')",
+        [id],
+        |row| row.get(0),
     )?)
 }

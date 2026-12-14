@@ -25,7 +25,7 @@ pub(crate) trait Source {
     /// Returns verified readable bytes for a current asset. Missing historical
     /// assets belong to history and do not appear in the current portable tree.
     fn open_asset(&self, path: &str) -> Result<File>;
-    /// Seed independent bare Git/LFS storage, preserving imported refs and names.
+    /// Seed independent bare Git storage, preserving imported refs and names.
     /// A folder source initializes empty history and returns no imported head.
     fn seed_history(&self, destination: &Path) -> Result<Option<String>>;
 }
@@ -44,7 +44,14 @@ impl Folder {
             ));
         }
         let mut paths = BTreeSet::from(["bluink.json".to_owned()]);
-        for name in ["items", "assets", "themes"] {
+        for name in [
+            "items",
+            "relations",
+            "stats",
+            "assets",
+            "themes",
+            "decision-assets",
+        ] {
             let directory = root.join(name);
             if directory.try_exists()? {
                 collect(&root, &directory, &mut paths)?;

@@ -13,7 +13,7 @@ mod order;
 mod tests;
 
 use super::{Error, Result, fields};
-use crate::domain::project::query::{ConditionDiagnostic, QueryDocument};
+use crate::domain::project::query::{ConditionDiagnostic, Predicate, QueryDocument};
 use rusqlite::{Transaction, types::Value};
 use std::collections::BTreeMap;
 
@@ -21,9 +21,16 @@ pub(crate) use dates::day_start;
 #[cfg(test)]
 pub(crate) use execute::matching_ids;
 pub(crate) use execute::{SearchOptions, candidate_page_cards, ordered_ids, search};
-pub(crate) use facets::{facet_counts, page_catalogue};
+pub(super) use facets::rebuild_page_counts;
+pub(crate) use facets::{facet_counts, label_catalogue, tag_catalogue};
 
-pub(crate) struct CompiledQuery {
+pub(crate) struct CompiledFilter {
+    ctes: Vec<String>,
+    filter: String,
+    parameters: Vec<Value>,
+}
+
+struct CompiledQuery {
     ctes: Vec<String>,
     filter: String,
     parameters: Vec<Value>,
@@ -37,11 +44,11 @@ pub(crate) struct CompiledQuery {
 struct Compiler {
     fields: BTreeMap<String, fields::Definition>,
     parameters: Vec<Value>,
+    parameter_offset: usize,
     ctes: Vec<String>,
     rank_text: bool,
     positive_text: Vec<String>,
-    pin_scope: Option<String>,
-    timezone: chrono_tz::Tz,
+    timezone: jiff::tz::TimeZone,
     /// Only header predicates, including one type and one state equality.
     fixed_scope: bool,
 }
@@ -49,7 +56,7 @@ struct Compiler {
 impl Compiler {
     fn bind(&mut self, value: impl Into<Value>) -> String {
         self.parameters.push(value.into());
-        format!("?{}", self.parameters.len())
+        format!("?{}", self.parameter_offset + self.parameters.len())
     }
 
     fn relation(&mut self, kind: &str, key: Option<&str>, named: bool) -> String {
@@ -69,47 +76,37 @@ impl Compiler {
     }
 }
 
-impl CompiledQuery {
+impl CompiledFilter {
     /// A joinable set of local item IDs, with its numbered bindings first.
     /// Consumers append their own bindings and keep this inside the same read
     /// transaction; no broad UUID list needs to cross the Rust/SQL boundary.
-    pub(crate) fn selection(&self) -> (String, Vec<Value>) {
+    pub(crate) fn selection(self) -> (String, Vec<Value>) {
         (
             format!(
                 "{}SELECT i.id FROM item i INDEXED BY item_query_header WHERE {}",
                 self.with(),
                 self.filter
             ),
-            self.parameters[..self.filter_parameters].to_vec(),
+            self.parameters,
         )
     }
 
-    /// The selection with its parameters numbered after `offset` earlier ones,
-    /// so a second selection can share a statement with the first.
-    pub(crate) fn selection_after(&self, offset: usize) -> (String, Vec<Value>) {
-        let (sql, parameters) = self.selection();
-        let mut renumbered = String::with_capacity(sql.len());
-        let mut rest = sql.as_str();
-        // Every placeholder is a bound `?N`; values never appear in the SQL.
-        while let Some(index) = rest.find('?') {
-            renumbered.push_str(&rest[..=index]);
-            rest = &rest[index + 1..];
-            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            if let Ok(number) = rest[..digits].parse::<usize>() {
-                renumbered.push_str(&(number + offset).to_string());
-                rest = &rest[digits..];
-            }
-        }
-        renumbered.push_str(rest);
-        (renumbered, parameters)
-    }
-
     fn with(&self) -> String {
-        if self.ctes.is_empty() {
-            String::new()
-        } else {
-            format!("WITH {} ", self.ctes.join(","))
-        }
+        with_ctes(&self.ctes)
+    }
+}
+
+impl CompiledQuery {
+    fn with(&self) -> String {
+        with_ctes(&self.ctes)
+    }
+}
+
+fn with_ctes(ctes: &[String]) -> String {
+    if ctes.is_empty() {
+        String::new()
+    } else {
+        format!("WITH {} ", ctes.join(","))
     }
 }
 
@@ -148,12 +145,13 @@ fn read_count(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<usize>
     })
 }
 
-pub(crate) fn compile(
+fn compile_conditions(
     tx: &Transaction<'_>,
     document: &QueryDocument,
-    pin_scope: Option<&str>,
-    timezone: chrono_tz::Tz,
-) -> Result<CompiledQuery> {
+    timezone: jiff::tz::TimeZone,
+    rank_text: bool,
+    parameter_offset: usize,
+) -> Result<(Compiler, String)> {
     let definitions = fields::definitions(tx)?;
     let schema = crate::structured_query::schema::QuerySchema::from_properties(
         definitions
@@ -165,20 +163,43 @@ pub(crate) fn compile(
     let mut compiler = Compiler {
         fields: definitions,
         parameters: Vec::new(),
+        parameter_offset,
         ctes: Vec::new(),
-        rank_text: document.sort.is_empty()
-            && document.clauses.iter().any(|clause| {
-                matches!(
-                    clause.predicate,
-                    crate::domain::project::query::Predicate::Text { .. }
-                )
-            }),
+        rank_text,
         positive_text: Vec::new(),
-        pin_scope: pin_scope.map(str::to_owned),
         timezone,
         fixed_scope: true,
     };
     let filter = compiler.conditions(document)?;
+    Ok((compiler, filter))
+}
+
+/// Compile membership only, numbering bindings after the host statement's existing bindings.
+pub(crate) fn compile_filter(
+    tx: &Transaction<'_>,
+    document: &QueryDocument,
+    timezone: jiff::tz::TimeZone,
+    parameter_offset: usize,
+) -> Result<CompiledFilter> {
+    let (compiler, filter) = compile_conditions(tx, document, timezone, false, parameter_offset)?;
+    Ok(CompiledFilter {
+        ctes: compiler.ctes,
+        parameters: compiler.parameters,
+        filter,
+    })
+}
+
+fn compile(
+    tx: &Transaction<'_>,
+    document: &QueryDocument,
+    timezone: jiff::tz::TimeZone,
+) -> Result<CompiledQuery> {
+    let rank_text = document.sort.is_empty()
+        && document
+            .clauses
+            .iter()
+            .any(|clause| matches!(clause.predicate, Predicate::Text { .. }));
+    let (mut compiler, filter) = compile_conditions(tx, document, timezone, rank_text, 0)?;
     let filter_parameters = compiler.parameters.len();
     let (score, from) = if !compiler.rank_text || compiler.positive_text.is_empty() {
         ("0.0", String::new())

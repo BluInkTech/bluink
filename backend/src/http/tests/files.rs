@@ -9,7 +9,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage bytes";
+const PNG: &[u8] = include_bytes!("../../../test-fixtures/one-pixel.png");
 
 fn asset_count(f: &Fixture) -> i64 {
     crate::store::Store::shared(f.root.path())
@@ -64,6 +64,10 @@ fn reopening_preserves_configured_static_and_font_resources() {
 }
 
 fn multipart(id: Option<&str>, file: bool, duplicate: bool, mime: &str) -> Vec<u8> {
+    multipart_file(id, file.then_some(PNG), duplicate, mime)
+}
+
+fn multipart_file(id: Option<&str>, file: Option<&[u8]>, duplicate: bool, mime: &str) -> Vec<u8> {
     let mut body = Vec::new();
     if let Some(id) = id {
         for _ in 0..if duplicate { 2 } else { 1 } {
@@ -74,9 +78,9 @@ fn multipart(id: Option<&str>, file: bool, duplicate: bool, mime: &str) -> Vec<u
             .unwrap();
         }
     }
-    if file {
+    if let Some(file) = file {
         write!(body,"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"pretend.png\"\r\nContent-Type: {mime}\r\n\r\n").unwrap();
-        body.extend_from_slice(PNG);
+        body.extend_from_slice(file);
         body.extend_from_slice(b"\r\n");
     }
     body.extend_from_slice(b"--test--\r\n");
@@ -180,7 +184,8 @@ fn static_resources_and_note_assets_keep_mime_security_headers_and_confined_path
 }
 
 #[test]
-fn multipart_uploads_use_random_names_preserve_bytes_and_leave_no_partial_files_on_rejection() {
+fn multipart_uploads_use_content_digests_and_leave_no_partial_files_on_rejection() {
+    use sha2::{Digest, Sha256};
     let (f, page, _assets) = fixture();
     let id = page["id"].as_str().unwrap();
     let (status, uploaded) = upload(
@@ -189,15 +194,21 @@ fn multipart_uploads_use_random_names_preserve_bytes_and_leave_no_partial_files_
     );
     assert_eq!(status, StatusCode::OK);
     let filename = uploaded["filename"].as_str().unwrap();
-    let uuid = uuid::Uuid::parse_str(filename.strip_suffix(".png").unwrap()).unwrap();
-    assert_eq!(uuid.get_version_num(), 4);
-    assert_eq!(uploaded["src"], format!("/assets/{id}/{filename}"));
-    assert_eq!(uploaded["contentType"], "image/png");
-    assert_eq!(uploaded["size"], PNG.len());
     let (status, headers, bytes) = f.request("GET", uploaded["src"].as_str().unwrap(), "");
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/png");
-    assert_eq!(bytes.as_ref(), PNG);
+    assert_eq!(
+        filename,
+        format!(
+            "{}.png",
+            crate::versioning::checkpoints::digest_hex(&Sha256::digest(&bytes))
+        )
+    );
+    assert_eq!(uploaded["src"], format!("/assets/{id}/{filename}"));
+    assert_eq!(uploaded["contentType"], "image/png");
+    assert_eq!(uploaded["originalSize"], PNG.len());
+    assert_eq!(uploaded["size"], bytes.len());
+    assert!(bytes.len() <= PNG.len());
     for (body, error) in [
         (
             multipart(None, true, false, "image/png"),
@@ -232,6 +243,84 @@ fn multipart_uploads_use_random_names_preserve_bytes_and_leave_no_partial_files_
         f.error("upload_asset", json!({}), StatusCode::BAD_REQUEST),
         "Expected multipart image upload."
     );
+    assert_eq!(asset_count(&f), 0);
+}
+
+#[test]
+fn only_a_saved_image_is_checkpointed_and_display_copies_stay_local() {
+    use image::{
+        ExtendedColorType, ImageEncoder,
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+    };
+    let (f, page, _) = fixture();
+    let id = page["id"].as_str().unwrap();
+    let (_, unused) = upload(
+        &f,
+        Body::from(multipart(Some(id), true, false, "image/png")),
+    );
+    let mut original = Vec::new();
+    let pixels = vec![32; 320 * 200 * 4];
+    PngEncoder::new_with_quality(&mut original, CompressionType::Fast, FilterType::NoFilter)
+        .write_image(&pixels, 320, 200, ExtendedColorType::Rgba8)
+        .unwrap();
+    let (status, image) = upload(
+        &f,
+        Body::from(multipart_file(
+            Some(id),
+            Some(&original),
+            false,
+            "image/png",
+        )),
+    );
+    assert_eq!(status, StatusCode::OK);
+    let src = image["src"].as_str().unwrap();
+    let filename = image["filename"].as_str().unwrap();
+    let master = f.request("GET", src, "").2;
+    assert!(master.len() < original.len());
+    assert_eq!(image["size"], master.len());
+    assert_eq!(image["originalSize"], original.len());
+    assert_eq!(
+        image::load_from_memory(&master)
+            .unwrap()
+            .into_rgba8()
+            .into_raw(),
+        pixels
+    );
+    let resized = f.request("GET", &format!("{src}?w=160"), "");
+    assert_eq!(resized.0, StatusCode::OK);
+    assert_eq!(image::load_from_memory(&resized.2).unwrap().width(), 160);
+    assert_eq!(
+        std::fs::read_dir(f.root.path().join(".cache/images-v1").join(id))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    let repo = crate::versioning::checkpoints::open(f.root.path()).unwrap();
+    let path = |name| crate::store::assets::owner_path(id, name).unwrap();
+    let tree = || repo.head().unwrap().peel_to_tree().unwrap();
+    let image_path = path(filename);
+    f.call("checkpoint_history", json!({}));
+    assert!(tree().get_path(image_path.as_ref()).is_err());
+    assert_eq!(asset_count(&f), 0);
+
+    f.call(
+        "update_item",
+        json!({"id":id,"version":page["version"],"meta":page["meta"],
+        "content":{"document":{"type":"doc","content":[{"type":"image","attrs":{"src":src}}]}}}),
+    );
+    f.call("checkpoint_history", json!({}));
+    let tree = tree();
+    let saved = tree.get_path(image_path.as_ref()).unwrap();
+    assert_eq!(
+        repo.find_blob(saved.id()).unwrap().content(),
+        master.as_ref()
+    );
+    assert!(
+        tree.get_path(path(unused["filename"].as_str().unwrap()).as_ref())
+            .is_err()
+    );
+    assert!(tree.get_name(".cache").is_none());
     assert_eq!(asset_count(&f), 1);
 }
 
@@ -320,7 +409,7 @@ fn disconnected_multipart_socket_leaves_no_asset_and_the_real_listener_stays_usa
         .0,
         StatusCode::OK
     );
-    assert_eq!(asset_count(&f), 1);
+    assert_eq!(asset_count(&f), 0);
 }
 
 #[cfg(unix)]

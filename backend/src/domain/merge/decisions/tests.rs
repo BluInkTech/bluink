@@ -45,12 +45,12 @@ fn context() -> Context {
         left: Source::Commit {
             id: "a".into(),
             committer_time: 1,
-            device: "Laptop".into(),
+            device: Some("00000000-0000-7000-8000-000000000001".into()),
         },
         right: Source::Commit {
             id: "b".into(),
             committer_time: 2,
-            device: "Desktop".into(),
+            device: Some("00000000-0000-7000-8000-000000000002".into()),
         },
     }
 }
@@ -77,7 +77,7 @@ fn resolution(selection: Selection) -> Resolution {
     Resolution {
         selection,
         resolved_at: "2026-10-31T12:00:00.000Z".into(),
-        device: "Laptop".into(),
+        device: "00000000-0000-7000-8000-000000000001".into(),
     }
 }
 fn expected(decision: &Value, item: &Value) -> Expected {
@@ -136,7 +136,6 @@ fn malformed_identity_alternatives_and_status_are_rejected() {
         "unknown",
         "archive",
         "timestamp",
-        "tags",
     ] {
         let mut bad = item.clone();
         match changed {
@@ -148,11 +147,9 @@ fn malformed_identity_alternatives_and_status_are_rejected() {
             "index" => bad["content"]["proposal"]["decision"]["provisional"] = json!(2),
             "unknown" => bad["content"]["proposal"]["decision"]["obsolete"] = json!(true),
             "archive" => bad["meta"]["state"] = json!("archived"),
-            "timestamp" => {
-                bad["content"]["resolution"] =
-                    json!({"selection":"first","resolved_at":"yesterday","device":"Laptop"});
+            _ => {
+                bad["content"]["resolution"] = json!({"selection":"first","resolved_at":"yesterday","device":"00000000-0000-7000-8000-000000000001"});
             }
-            _ => bad["tags"] = json!(["hidden"]),
         }
         assert!(
             validate_canonical(&bad, bad["id"].as_str().unwrap()).is_err(),
@@ -357,11 +354,11 @@ fn current_property_constraints_can_block_an_old_resolution_without_mutation() {
 
 #[test]
 fn restored_declarations_can_be_confirmed_but_deletion_keeps_its_uses_safe() {
-    let declaration = named("tag", "shared");
+    let declaration = named("label", "shared");
     let declaration_id = declaration["id"].as_str().unwrap().to_owned();
     let base = snapshot(std::slice::from_ref(&declaration));
     let mut note = page(10);
-    note["tags"] = json!(["shared"]);
+    note["content"]["document"]["content"][0]["attrs"]["labels"] = json!(["shared"]);
     let left = snapshot(&[declaration, note.clone()]);
     let right = snapshot(&[]);
     let candidate = snapshot(std::slice::from_ref(&note));

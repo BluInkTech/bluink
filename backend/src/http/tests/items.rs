@@ -11,11 +11,21 @@ use serde_json::{Value, json};
 #[test]
 fn mutations_preserve_canonical_revisions_omitted_fields_and_invalidate_indexed_results() {
     let f = Fixture::new(true);
-    let created = f.call("create_item", json!({"meta":{"type":"page","title":"Original"},"tags":["original"],"content":page_content("Visible preview text")}));
+    let [original, changed] = ["Original", "Changed"].map(|name| f.tag(name));
+    // Notes name tags by ID, and only tags that exist.
+    assert_eq!(
+        f.error(
+            "create_item",
+            json!({"meta":{"type":"page","title":"Unknown"},"tags":["01a0e2a0-0000-7000-8000-00000000dead"],"content":page_content("")}),
+            StatusCode::BAD_REQUEST
+        ),
+        "Unknown tag."
+    );
+    let created = f.call("create_item", json!({"meta":{"type":"page","title":"Original"},"tags":[original],"content":page_content("Visible preview text")}));
     let id = &created["id"];
-    f.call("query_items", json!({"query":criteria([tag("original")])}));
+    f.call("query_items", json!({"query":criteria([tag(&original)])}));
     let updated = f.call("update_item", json!({"id":id,"version":created["version"],"meta":{"title":"Changed"},"content":created["content"]}));
-    assert_eq!(updated["tags"], json!(["original"]));
+    assert_eq!(updated["tags"], json!([original]));
     assert!(
         f.error(
             "update_item",
@@ -24,17 +34,15 @@ fn mutations_preserve_canonical_revisions_omitted_fields_and_invalidate_indexed_
         )
         .contains("changed since it was read")
     );
-    let tagged = f.call(
-        "set_item_tags",
-        json!({"id":id,"version":updated["version"],"tags":["changed"]}),
-    );
-    assert_eq!(tagged["content"], created["content"]);
+    // Tags are edges beside the note: setting them keeps its version.
+    let tagged = f.call("set_item_tags", json!({"id":id,"tags":[changed]}));
+    assert_eq!(tagged, json!({"id":id,"tags":[changed]}));
     let metadata = f.call(
         "update_item_meta",
-        json!({"id":id,"version":tagged["version"],"meta":{"title":"Metadata"}}),
+        json!({"id":id,"version":updated["version"],"meta":{"title":"Metadata"}}),
     );
     assert_eq!(metadata["content"], json!({}));
-    assert_eq!(metadata["tags"], json!(["changed"]));
+    assert_eq!(metadata["tags"], json!([changed]));
     for meta in [
         json!({"title":42}),
         json!({"propertyKeys":5}),
@@ -51,42 +59,31 @@ fn mutations_preserve_canonical_revisions_omitted_fields_and_invalidate_indexed_
     }
     let task = f.call("mutate_note_task", json!({"noteId":id,"version":metadata["version"],"change":{"kind":"create","text":"Review this"}}));
     assert_eq!(task["content"]["text"], "Review this");
-    let pin = f.call(
-        "set_note_pin",
-        json!({"noteId":id,"version":metadata["version"],"pinned":true,"scopeId":f.call("read_workspace_context",json!({}))["defaultWorkspace"]["id"]}),
-    );
-    assert_eq!(pin["pinned"], true);
-    // A pin change from the revision before the pin is stale.
-    f.error(
-        "set_note_pin",
-        json!({"noteId":id,"version":metadata["version"],"pinned":false,"scopeId":f.call("read_workspace_context",json!({}))["defaultWorkspace"]["id"]}),
-        StatusCode::BAD_REQUEST,
-    );
+    // A task is its own item; the note keeps its revision.
     let read = f.call("read_item", json!({"id":id}));
-    assert_eq!(read["version"], pin["version"]);
+    assert_eq!(read["version"], metadata["version"]);
+    assert!(read.get("pins").is_none());
     assert_eq!(read["meta"]["title"], "Metadata");
     assert_eq!(read["content"], created["content"]);
     assert_eq!(
-        f.call("query_items", json!({"query":criteria([tag("changed")])}))["items"][0]["id"],
+        f.call("query_items", json!({"query":criteria([tag(&changed)])}))["items"][0]["id"],
         *id
     );
     assert_eq!(
-        f.call("query_items", json!({"query":criteria([tag("original")])}))["count"],
+        f.call("query_items", json!({"query":criteria([tag(&original)])}))["count"],
         0
     );
-    for body in [
-        json!({"noteId":id,"version":read["version"],"pinned":"yes"}),
-        json!({"noteId":id,"version":123,"pinned":true}),
-    ] {
-        f.error("set_note_pin", body, StatusCode::BAD_REQUEST);
-    }
-    assert_eq!(
-        f.call("read_item", json!({"id":id}))["version"],
-        read["version"]
+    f.error(
+        "update_item_meta",
+        json!({"id":id,"version":created["version"],"meta":{"state":"archived"}}),
+        StatusCode::BAD_REQUEST,
     );
     assert_eq!(
-        f.call("delete_item", json!({"id":id})),
-        json!({"deleted":true})
+        f.call(
+            "update_item_meta",
+            json!({"id":id,"version":read["version"],"meta":{"state":"archived"}})
+        )["meta"]["state"],
+        "archived"
     );
     assert_eq!(
         f.call("read_item", json!({"id":id}))["meta"]["state"],
@@ -97,13 +94,14 @@ fn mutations_preserve_canonical_revisions_omitted_fields_and_invalidate_indexed_
 #[test]
 fn public_reads_queries_and_batch_hydration_share_projection_and_validation() {
     let f = Fixture::new(false);
-    let note = f.call("create_item", json!({"meta":{"type":"page","title":"Alpha"},"tags":["research"],"content":page_content("Visible preview text")}));
+    let research = f.tag("Research");
+    let note = f.call("create_item", json!({"meta":{"type":"page","title":"Alpha"},"tags":[research],"content":page_content("Visible preview text")}));
     let id = &note["id"];
 
     let full = f.call("read_item", json!({"id":id}));
     assert_eq!(full["version"], note["version"]);
     assert_eq!(full["content"], note["content"]);
-    assert_eq!(full["tags"], json!(["research"]));
+    assert_eq!(full["tags"], json!([research]));
     assert!(full.get("analytics").is_none());
     assert_eq!(
         f.call("read_item", json!({"id":id,"options":{"content":false}}))["content"],
@@ -130,12 +128,12 @@ fn public_reads_queries_and_batch_hydration_share_projection_and_validation() {
     );
     let batch = f.call(
         "read_items",
-        json!({"ids":[uuid::Uuid::new_v4().to_string(),id]}),
+        json!({"ids":[uuid::Uuid::now_v7().to_string(),id]}),
     );
     assert_eq!(batch.as_array().unwrap().len(), 1);
     assert_eq!(batch[0]["id"], *id);
     assert_eq!(batch[0]["content"], json!({}));
-    let all = f.call("read_items", json!({}));
+    let all = f.call("query_items", json!({"query":criteria([])}))["items"].clone();
     assert_eq!(
         all.as_array().unwrap().len(),
         crate::domain::project::item::list_project_item_ids(f.root.path())
@@ -144,13 +142,11 @@ fn public_reads_queries_and_batch_hydration_share_projection_and_validation() {
     );
     assert!(all.as_array().unwrap().iter().any(|item| item["id"] == *id));
     for body in [
+        json!({}),
         json!({"ids":[id],"query":criteria([])}),
         json!({"ids":vec![id;513]}),
     ] {
-        assert_eq!(
-            f.error("read_items", body, StatusCode::BAD_REQUEST),
-            "Read up to 512 item IDs, without a query."
-        );
+        f.error("read_items", body, StatusCode::BAD_REQUEST);
     }
     for (name, body) in [
         (
@@ -158,7 +154,7 @@ fn public_reads_queries_and_batch_hydration_share_projection_and_validation() {
             json!({"query":criteria([field("unregistered", "value")])}),
         ),
         ("query_items", json!({"query":criteria([]),"limit":0})),
-        ("read_item", json!({"id":uuid::Uuid::new_v4().to_string()})),
+        ("read_item", json!({"id":uuid::Uuid::now_v7().to_string()})),
     ] {
         f.error(name, body, StatusCode::BAD_REQUEST);
     }
@@ -168,14 +164,18 @@ fn public_reads_queries_and_batch_hydration_share_projection_and_validation() {
 fn task_queries_keep_collection_membership_page_defaults_scope_and_paging() {
     let f = Fixture::new(true);
     let mut notes = Vec::new();
-    for tag in ["writing", "research"] {
+    let writing = f.tag("Writing");
+    for (title, tag) in [
+        ("writing", writing.clone()),
+        ("research", f.tag("Research")),
+    ] {
         let note = f.call(
             "create_item",
-            json!({"meta":{"type":"page","title":tag},"tags":[tag],"content":page_content("")}),
+            json!({"meta":{"type":"page","title":title},"tags":[tag],"content":page_content("")}),
         );
         f.call(
             "mutate_note_task",
-            json!({"noteId":note["id"],"change":{"kind":"create","text":format!("Check {tag}")}}),
+            json!({"noteId":note["id"],"change":{"kind":"create","text":format!("Check {title}")}}),
         );
         notes.push(note);
     }
@@ -188,7 +188,7 @@ fn task_queries_keep_collection_membership_page_defaults_scope_and_paging() {
     );
     let selected = f.call(
         "query_note_tasks",
-        json!({"query":criteria([field("type", "page"), field("state", "active"), tag("writing")]).sorted([desc("modified")]),"status":"open"}),
+        json!({"query":criteria([field("type", "page"), field("state", "active"), tag(&writing)]).sorted([desc("modified")]),"status":"open"}),
     );
     assert_eq!(selected["count"], 1);
     assert_eq!(selected["items"][0]["noteId"], notes[0]["id"]);
@@ -220,10 +220,12 @@ fn task_queries_keep_collection_membership_page_defaults_scope_and_paging() {
 }
 
 fn pending_completions(f: &Fixture) -> usize {
-    crate::domain::test_support::activity_events(f.root.path())
+    crate::domain::test_support::activity_pending(f.root.path())
         .iter()
-        .filter(|event| event["kind"] == "task_completed")
-        .count()
+        .map(|row| row["tasksCompleted"].as_u64().unwrap())
+        .sum::<u64>()
+        .try_into()
+        .unwrap()
 }
 
 #[test]
@@ -306,6 +308,48 @@ fn task_reopen_records_each_completion_and_text_edits_do_not_create_writing_acti
 }
 
 #[test]
+fn a_task_note_and_checklist_save_with_an_edit_and_come_back_in_task_lists() {
+    let f = Fixture::new(false);
+    let note = f.call(
+        "create_item",
+        json!({"meta":{"type":"page","title":"Draft"},"content":page_content("")}),
+    );
+    let created = f.call(
+        "mutate_note_task",
+        json!({"noteId":note["id"],"change":{"kind":"create","text":"Send the draft"}}),
+    );
+    let edited = f.call("mutate_note_task",json!({"noteId":note["id"],"change":{"kind":"edit","taskId":created["id"],"revision":created["version"],
+        "text":"Send the draft","notes":"Middle chapters only.","checklist":[{"id":"a","text":"Export","done":true}]}}));
+    let listed = &f.call(
+        "query_note_tasks",
+        json!({"noteId":note["id"],"status":"open"}),
+    )["items"][0];
+    assert_eq!(listed["notes"], "Middle chapters only.");
+    assert_eq!(
+        listed["checklist"],
+        json!([{"id":"a","text":"Export","done":true}])
+    );
+    f.error("mutate_note_task",json!({"noteId":note["id"],"change":{"kind":"edit","taskId":created["id"],"revision":edited["version"],
+        "text":"Send","checklist":[{"id":"a","text":"Export"}]}}),StatusCode::BAD_REQUEST);
+    // Without them, a task lists neither.
+    let plain = f.call(
+        "mutate_note_task",
+        json!({"noteId":note["id"],"change":{"kind":"create","text":"Plain"}}),
+    );
+    let tasks = f.call(
+        "query_note_tasks",
+        json!({"noteId":note["id"],"status":"open"}),
+    );
+    let row = tasks["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == plain["id"])
+        .unwrap();
+    assert!(row.get("notes").is_none() && row.get("checklist").is_none());
+}
+
+#[test]
 fn goals_preserve_scopes_dates_and_atomic_reservations() {
     let f = Fixture::new(true);
     let body = json!({"scope":"all_notes","startDate":"2026-09-01","endDate":"2026-10-31","dailyWordTarget":500});
@@ -315,12 +359,13 @@ fn goals_preserve_scopes_dates_and_atomic_reservations() {
     assert!(f.error("create_writing_goal", json!({"scope":"all_notes","startDate":"2026-10-01","endDate":"2026-11-30","dailyWordTarget":250}), StatusCode::BAD_REQUEST).contains("already has a writing goal"));
     let later = f.call("create_writing_goal", json!({"scope":"all_notes","startDate":"2026-11-01","endDate":"2026-12-31","dailyWordTarget":300}));
     assert_ne!(later["id"], first["id"]);
-    let view = f.call("create_item", json!({"meta":{"type":"workspace","title":"Novel chapters"},"content":{"query":criteria([tag("novel")]).sorted([desc("modified")])}}));
-    let scoped = f.call("create_writing_goal", json!({"scope":"view","viewId":view["id"],"startDate":"2026-09-01","endDate":"2026-10-31","dailyWordTarget":500}));
-    assert_eq!(scoped["content"]["viewId"], view["id"]);
+    let novel = f.tag("Novel");
+    let folder = f.call("create_smart_folder", json!({"title":"Novel chapters","query":criteria([tag(&novel)]).sorted([desc("modified")])}))["folder"].clone();
+    let scoped = f.call("create_writing_goal", json!({"scope":"folder","folderId":folder["id"],"startDate":"2026-09-01","endDate":"2026-10-31","dailyWordTarget":500}));
+    assert_eq!(scoped["content"]["folderId"], folder["id"]);
     assert_eq!(
         scoped["content"]["query"],
-        json!(criteria([tag("novel")]).sorted([desc("modified")]))
+        json!(criteria([tag(&novel)]).sorted([desc("modified")]))
     );
     let concurrent = Fixture::new(false);
     let request = || {

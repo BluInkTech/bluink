@@ -17,7 +17,7 @@ pub(crate) mod item;
 pub(crate) mod model;
 mod sequence;
 pub(crate) mod validation;
-mod value;
+pub(crate) mod value;
 
 #[cfg(test)]
 mod fixtures;

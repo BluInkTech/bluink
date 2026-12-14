@@ -20,35 +20,38 @@ fn seed(store: &Store, root: &Path) -> (Value, git2::Oid, String) {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(b"Independent backup attachment").unwrap();
     file.rewind().unwrap();
-    let asset = checkpoints::install_asset(root, &mut file).unwrap();
+    let asset = checkpoints::install_asset(&checkpoints::open(root).unwrap(), &mut file).unwrap();
     let oid = asset.oid().to_owned();
     store.write(move |tx| {
         let id=prepared.install(tx,ExpectedRevision::New)?;
         tx.execute("UPDATE project_state SET generation=1",[])?;
         git::mark_item_dirty(tx,copy["id"].as_str().unwrap(),copy["revision"].as_str().unwrap(),1)?;
         let project:String=tx.query_row("SELECT project_uuid FROM project_state",[],|row|row.get(0))?;
-        git::put_record(tx,"bluink.json",&json!({"format":"bluink-project","formatVersion":20,"id":project,"defaultWorkspaceId":Uuid::now_v7().to_string(),"analytics":{"timezone":"UTC","eventRetentionDays":14}}),&Uuid::now_v7().to_string(),1)?;
+        git::put_record(tx,"bluink.json",&json!({"format":"bluink-project","formatVersion":20,"id":project,"startPage":{"kind":"dashboard","id":Uuid::now_v7().to_string()},"analytics":{"timezone":"UTC"}}),&Uuid::now_v7().to_string(),1)?;
         let identity=crate::domain::project::identity::ItemId::try_from(copy["id"].as_str().unwrap()).unwrap();
         let path=identity.asset_directory(Path::new("")).join("attachment.txt").to_string_lossy().replace('\\',"/");
         git::put_asset(tx,&path,Some(id),&asset,1)?;
         Ok(())
     }).unwrap();
-    let head = crate::versioning::test_support::checkpoint(root, store, "device", "Backup test")
-        .unwrap()
-        .unwrap();
+    let head = crate::versioning::test_support::checkpoint(
+        root,
+        store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     (value, head, oid)
 }
 
 fn object(root: &Path, oid: &str) -> std::path::PathBuf {
     root.join(checkpoints::DIRECTORY)
-        .join("lfs/objects")
+        .join("assets")
         .join(&oid[..2])
-        .join(&oid[2..4])
-        .join(oid)
+        .join(&oid[2..])
 }
 
 #[test]
-fn full_backup_restores_uncheckpointed_save_receipt_capture_and_assets_without_source() {
+fn full_backup_restores_uncheckpointed_save_receipt_dirty_path_and_assets_without_source() {
     let source = tempfile::tempdir().unwrap();
     let outputs = tempfile::tempdir().unwrap();
     let store = Store::create(source.path(), Uuid::now_v7()).unwrap();
@@ -76,7 +79,6 @@ fn full_backup_restores_uncheckpointed_save_receipt_capture_and_assets_without_s
                 &accepted,
                 &json!({"accepted":accepted}),
             )?;
-            git::capture(tx, &Uuid::now_v7().to_string(), Some(&head.to_string()), 2)?;
             Ok(())
         })
         .unwrap();
@@ -88,7 +90,7 @@ fn full_backup_restores_uncheckpointed_save_receipt_capture_and_assets_without_s
     let destination = outputs.path().join("backup");
     let backup = create(&store, &destination).unwrap();
     assert_eq!(backup.snapshot.generation, 2);
-    assert_eq!(backup.history.lfs_objects, 1);
+    assert_eq!(backup.history.local_assets, 1);
     assert!(!store.read(maintenance::protected).unwrap());
     drop(store);
     source.close().unwrap();
@@ -104,7 +106,7 @@ fn full_backup_restores_uncheckpointed_save_receipt_capture_and_assets_without_s
             );
             assert_eq!(
                 tx.query_row::<i64, _, _>(
-                    "SELECT count(*) FROM capture WHERE generation=2",
+                    "SELECT count(*) FROM dirty_path WHERE generation=2",
                     [],
                     |row| row.get(0)
                 )?,

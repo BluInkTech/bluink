@@ -15,7 +15,6 @@ use crate::store::projections::passages;
 pub(crate) struct SearchDocument {
     pub(crate) id: String,
     pub(crate) revision: String,
-    pub(crate) created_at: String,
     pub(crate) title: String,
     pub(crate) preview: String,
     pub(crate) preview_image: Option<String>,
@@ -28,12 +27,14 @@ pub(crate) struct SearchDocument {
     pub(crate) page_links: Vec<String>,
     /// A page's export facts as JSON; absent for other item types.
     pub(crate) export_facts: Option<String>,
+    pub(crate) image_sources: Vec<String>,
     pub(crate) snippet_citation_targets: Vec<String>,
     pub(crate) snippet_embed_targets: Vec<String>,
     pub(crate) passages: Vec<PassageRecord>,
     pub(crate) task: Option<TaskRecord>,
     pub(crate) snippet: Option<JsonValue>,
-    pub(crate) pins: Vec<String>,
+    /// The smart folder a dashboard is inside.
+    pub(crate) folder: Option<String>,
     pub(crate) metadata: JsonValue,
 }
 
@@ -43,19 +44,6 @@ fn string_at(value: &JsonValue, key: &str) -> String {
         .and_then(JsonValue::as_str)
         .unwrap_or_default()
         .to_owned()
-}
-
-fn string_array(value: Option<&JsonValue>) -> Vec<String> {
-    value
-        .and_then(JsonValue::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(JsonValue::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 pub(crate) fn project_task(id: &str, envelope: &ItemEnvelope<'_>) -> Option<TaskRecord> {
@@ -81,8 +69,10 @@ pub(crate) fn project_task(id: &str, envelope: &ItemEnvelope<'_>) -> Option<Task
             .and_then(JsonValue::as_str)
             .map(str::to_owned),
         // The projection keeps owner, completion and due day; queries read
-        // properties from the task's metadata.
+        // properties, the note and the checklist from the task itself.
         properties: serde_json::Map::new(),
+        notes: None,
+        checklist: None,
     })
 }
 
@@ -111,25 +101,26 @@ pub(crate) fn project_item(value: &JsonValue, id: &str) -> Result<SearchDocument
         None
     };
     // Pages and templates record what export needs once, when they are saved.
-    let export_facts = matches!(envelope.kind, ItemType::Page | ItemType::Template)
-        .then(|| {
-            serde_json::to_string(&crate::domain::publication::preflight::document_facts(
+    let (export_facts, image_sources) =
+        if matches!(envelope.kind, ItemType::Page | ItemType::Template) {
+            let facts = crate::domain::publication::preflight::document_facts(
                 crate::domain::document::document_root(content),
-            ))
-        })
-        .transpose()
-        .map_err(|error| error.to_string())?;
+            );
+            let json = serde_json::to_string(&facts).map_err(|error| error.to_string())?;
+            (Some(json), facts.images)
+        } else {
+            (None, Vec::new())
+        };
     let page_links = projection.page_links;
     let mut reference_targets = page_links.clone();
     reference_targets.sort();
     reference_targets.dedup();
-    let mut pins = string_array(value.get("pins"));
-    pins.sort();
-    pins.dedup();
+    let folder = (envelope.kind == ItemType::Dashboard)
+        .then(|| content["folderId"].as_str().map(str::to_owned))
+        .flatten();
     Ok(SearchDocument {
         id: id.to_owned(),
         revision: envelope.revision.to_owned(),
-        created_at: envelope.created_at.to_owned(),
         title: string_at(&meta, "title"),
         preview: bounded_preview(&projection.text),
         preview_image: projection.preview_image,
@@ -140,12 +131,13 @@ pub(crate) fn project_item(value: &JsonValue, id: &str) -> Result<SearchDocument
         reference_targets,
         page_links,
         export_facts,
+        image_sources,
         snippet_citation_targets: projection.snippet_citations,
         snippet_embed_targets: projection.snippet_embeds,
         passages,
         task,
         snippet,
-        pins,
+        folder,
         metadata: meta,
     })
 }

@@ -1,16 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
-//! CLI options select existing versioning operations; their policies stay in
-//! the same application methods and store used by the browser.
-use super::{
-    Application, CommandRequest, CommandResult, Result, internal_message, invalid_request,
-};
+//! CLI history and sync actions select existing versioning operations; their
+//! policies stay in the same application methods and store used by the browser.
+use super::{Application, CommandResult, Result, internal_message, invalid_request};
 use crate::application::collections::EmptyRequest;
 use crate::versioning::{
-    model::{HistoryPreview, HistoryPreviewRequest, HistoryRequest, HistoryRestoreRequest},
+    model::{HistoryPreview, HistoryPreviewRequest, HistoryRestoreRequest},
     sync::model::{CloneProject, ConfigureSync},
 };
 use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+/// A restore preview, or with the token from that preview, the restore itself.
+pub(crate) struct RestoreRequest {
+    pub(crate) checkpoint: String,
+    pub(crate) item: Option<String>,
+    pub(crate) confirm: Option<String>,
+}
+
+pub(crate) enum SyncRequest {
+    Sync,
+    Status,
+    Connect {
+        origin: String,
+        create: bool,
+    },
+    Disconnect,
+    Clone {
+        origin: String,
+        destination: PathBuf,
+    },
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,126 +54,67 @@ impl ReviewedRestore {
 }
 
 impl Application {
-    pub(super) fn command_history(&self, request: &CommandRequest) -> Result<CommandResult> {
-        let item_id = request
-            .string("item", "--item needs an item ID")?
-            .map(str::to_owned);
-        let before = request
-            .string("before", "--before needs a checkpoint ID")?
-            .map(str::to_owned);
-        let limit = request
-            .string("limit", "--limit needs a page size")?
-            .map(|n| {
-                n.parse::<usize>()
-                    .map_err(|_| invalid_request("--limit needs a nonnegative whole number"))
-            })
-            .transpose()?;
-        self.read_history(HistoryRequest {
-            item_id,
-            before,
-            limit,
-        })
-        .map(CommandResult::History)
-    }
-
-    pub(super) fn command_restore(&self, request: &CommandRequest) -> Result<CommandResult> {
-        let commit_id = request
-            .required("checkpoint", "--checkpoint requires a history commit ID")?
-            .to_owned();
-        let item_id = request
-            .string("item", "--item needs an item ID")?
-            .map(str::to_owned);
-        let confirm = request.flag("confirm")?;
-        let token = request.string("review-token", "--review-token needs the reviewed token")?;
-        if confirm != token.is_some() {
-            return Err(invalid_request(
-                "Use --confirm and --review-token together with the token from your preview.",
-            ));
-        }
+    pub(super) fn command_restore(&self, request: &RestoreRequest) -> Result<CommandResult> {
         let reviewed =
             ReviewedRestore::new(self.preview_history_restore(HistoryPreviewRequest {
-                commit_id: commit_id.clone(),
-                item_id: item_id.clone(),
+                commit_id: request.checkpoint.clone(),
+                item_id: request.item.clone(),
             })?)?;
-        let Some(token) = token else {
+        let Some(token) = &request.confirm else {
             return Ok(CommandResult::RestorePreview(reviewed));
         };
-        if reviewed.review_token != token {
+        if &reviewed.review_token != token {
             return Err(invalid_request(
                 "Restore preview changed. Review a fresh preview before confirming.",
             ));
         }
         self.restore_history(HistoryRestoreRequest {
-            commit_id,
-            item_id,
+            commit_id: request.checkpoint.clone(),
+            item_id: request.item.clone(),
             expected_head: reviewed.preview.expected_head,
             expected_generation: reviewed.preview.expected_generation,
         })
         .map(CommandResult::Restored)
     }
 
-    pub(super) fn command_sync(&self, request: &CommandRequest) -> Result<CommandResult> {
-        if request.values.contains_key("destination") {
-            return Err(invalid_request("--destination is only for --open-from"));
-        }
-        let origin = request.string("origin", "--origin needs an absolute folder or Git URL")?;
-        let create = request.flag("create")?;
-        if create && origin.is_none() {
-            return Err(invalid_request("--create requires --origin"));
-        }
-        let status = match (origin, request.flag("status")?, request.flag("disconnect")?) {
-            (Some(origin), false, false) => self.configure_sync(ConfigureSync {
-                origin: Some(origin.to_owned()),
-                create: Some(create),
+    pub(super) fn command_sync(&self, request: &SyncRequest) -> Result<CommandResult> {
+        let status = match request {
+            SyncRequest::Connect { origin, create } => self.configure_sync(ConfigureSync {
+                access: None,
+                origin: Some(origin.clone()),
+                create: Some(*create),
             })?,
-            (None, true, false) => self.read_sync_status(EmptyRequest {})?,
-            (None, false, true) => self.configure_sync(ConfigureSync {
+            SyncRequest::Status => self.read_sync_status(EmptyRequest {})?,
+            SyncRequest::Disconnect => self.configure_sync(ConfigureSync {
+                access: None,
                 origin: None,
                 create: None,
             })?,
-            (None, false, false) => {
+            SyncRequest::Sync => {
                 let status = self.sync_project(EmptyRequest {})?;
                 if let Some(error) = &status.error {
                     return Err(invalid_request(error.clone()));
                 }
                 status
             }
-            _ => {
-                return Err(invalid_request(
-                    "Choose one sync action: --status, --origin, --disconnect or sync without options.",
-                ));
-            }
+            SyncRequest::Clone {
+                origin,
+                destination,
+            } => return self.command_clone(origin, destination),
         };
         Ok(CommandResult::Sync(status))
     }
 
-    pub(super) fn command_clone(&self, request: &CommandRequest) -> Result<CommandResult> {
-        if request.flag("status")?
-            || request.flag("create")?
-            || request.flag("disconnect")?
-            || request.values.contains_key("origin")
-        {
-            return Err(invalid_request(
-                "--open-from cannot be combined with other sync actions",
-            ));
-        }
-        let origin = request
-            .required(
-                "open-from",
-                "--open-from needs an absolute folder or Git URL",
-            )?
-            .to_owned();
-        let destination = request
-            .path(request.required(
-                "destination",
-                "--open-from requires a new --destination folder",
-            )?)
+    pub(super) fn command_clone(&self, origin: &str, destination: &Path) -> Result<CommandResult> {
+        super::require_absolute(destination)?;
+        let destination = destination
             .to_str()
             .ok_or_else(|| invalid_request("Destination path must be valid Unicode"))?
             .to_owned();
         self.history
             .clone_project(&CloneProject {
-                origin,
+                access: None,
+                origin: origin.to_owned(),
                 destination,
             })
             .map(CommandResult::Cloned)

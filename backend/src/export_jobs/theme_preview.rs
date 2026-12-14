@@ -106,10 +106,8 @@ fn sample_project(
         root,
         "UTC",
         &json!({
-            "query": crate::domain::project::query::QueryDocument::active_pages(),
-            "widgets": [{"id": uuid::Uuid::now_v7().to_string(), "title": "Preview", "topBar": true,
-                "home": {"span": 12, "hidden": true},
-                "config": {"kind": "layout", "mode": "cards", "query": crate::domain::project::query::QueryDocument::default()}}]
+            "folder": {"title": "All notes", "query": crate::domain::project::query::QueryDocument::default()},
+            "dashboards": [{"title": "Preview", "widgets": []}]
         }),
     )?;
     crate::versioning::checkpoints::initialize(root)

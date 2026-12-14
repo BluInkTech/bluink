@@ -6,7 +6,7 @@ use crate::domain::merge::{
     model::Fragment,
 };
 use crate::domain::project;
-use crate::store::io::{self, LockMode};
+use crate::store::io;
 use crate::versioning::{History, Result, failure, repository};
 use git2::{Oid, Repository};
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ fn preview(repo: &Repository, head: Oid, id: &str) -> Result<FilePreview> {
         .proposal
         .file_decision()
         .ok_or_else(|| failure("Expected a package-file decision"))?;
-    let source = source(repo, files.get(&file.path).copied())?;
+    let source = source(repo, &file.path, files.get(&file.path).copied())?;
     let current = file
         .current(source.as_deref())
         .map_err(|e| failure(e).classified("stale_decision"))?;
@@ -78,14 +78,17 @@ fn preview(repo: &Repository, head: Oid, id: &str) -> Result<FilePreview> {
     })
 }
 
-pub(super) fn fragment(repo: &Repository, oid: Option<Oid>) -> Result<Fragment> {
-    Ok(source(repo, oid)?.map_or(Fragment::Missing, |s| Fragment::Present(Value::String(s))))
+pub(super) fn fragment(repo: &Repository, path: &str, oid: Option<Oid>) -> Result<Fragment> {
+    Ok(source(repo, path, oid)?.map_or(Fragment::Missing, |s| Fragment::Present(Value::String(s))))
 }
 
-fn source(repo: &Repository, oid: Option<Oid>) -> Result<Option<String>> {
+pub(super) fn source(repo: &Repository, path: &str, oid: Option<Oid>) -> Result<Option<String>> {
+    if repository::tracked(path) == Some(repository::Kind::Binary) {
+        return Ok(oid.map(|oid| oid.to_string()));
+    }
     oid.map(|oid| {
         String::from_utf8(repo.find_blob(oid)?.content().to_vec())
-            .map_err(|_| failure("Portable package files must be UTF-8 or LFS pointers"))
+            .map_err(|_| failure("Portable package files must be UTF-8"))
     })
     .transpose()
 }
@@ -96,7 +99,7 @@ pub(super) fn apply_choice(
     file: &FileDecision,
     selected: &Fragment,
 ) -> Result<()> {
-    let current = source(repo, files.get(&file.path).copied())?;
+    let current = source(repo, &file.path, files.get(&file.path).copied())?;
     let next = file
         .apply(current.as_deref(), selected)?
         .map_or(Fragment::Missing, |text| {
@@ -122,12 +125,18 @@ pub(super) fn apply(
             let text = value
                 .as_str()
                 .ok_or_else(|| failure("Invalid file choice"))?;
-            if repository::tracked(path) == Some(repository::Kind::Binary) {
-                super::super::lfs::Pointer::parse(text.as_bytes())?;
+            let oid = if repository::tracked(path) == Some(repository::Kind::Binary) {
+                let oid = Oid::from_str(text)?;
+                if files.get(&format!("decision-assets/{oid}")) != Some(&oid) {
+                    return Err(failure("Decision attachment is absent from the checkpoint"));
+                }
+                repo.find_blob(oid)?;
+                oid
             } else {
                 super::super::checkpoint::validate_file(path, text.as_bytes())?;
-            }
-            files.insert(path.into(), repo.blob(text.as_bytes())?);
+                repo.blob(text.as_bytes())?
+            };
+            files.insert(path.into(), oid);
         }
     }
     Ok(())
@@ -140,7 +149,7 @@ impl History {
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _process = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         self.checkpoint_locked(&repo)?;
         preview(
@@ -155,14 +164,13 @@ impl History {
         id: &str,
         expected: &Expected,
         selection: Selection,
-        device: &str,
     ) -> Result<(Prepared, Value, Vec<Value>)> {
         let _serial = self
             .serial
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _process = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         self.checkpoint_locked(&repo)?;
         let head = repository::head(&repo)?.ok_or_else(|| failure("No checkpoint"))?;
@@ -190,8 +198,8 @@ impl History {
         apply_choice(&repo, &mut files, file, &selected)?;
         record.resolution = Some(Resolution {
             selection,
-            device: device.into(),
-            resolved_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            device: self.device_id()?,
+            resolved_at: crate::time::format_millis(jiff::Timestamp::now()),
         });
         let config = project::config::parse_project_config(
             repo.find_blob(
@@ -228,7 +236,7 @@ impl History {
         let items = changed_targets(&repo, &changes)?;
         let tree = repository::changed_tree(&repo, Some(head), &changes)?;
         let commit = self.commit(&repo, Some(head), tree, "Resolve package decision")?;
-        let generation = self.generation()?;
+        let generation = self.content_generation()?;
         repo.reference(super::PENDING, commit, true, "Prepared decision")?;
         Ok((
             Prepared {

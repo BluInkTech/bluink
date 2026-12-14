@@ -3,7 +3,6 @@
 use super::*;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
-mod gitea;
 
 struct Pair {
     temp: tempfile::TempDir,
@@ -35,6 +34,7 @@ impl Pair {
         let origin = temp.path().join("origin.git");
         first
             .configure_sync(&model::ConfigureSync {
+                access: None,
                 origin: Some(origin.to_string_lossy().into_owned()),
                 create: Some(true),
             })
@@ -43,6 +43,7 @@ impl Pair {
         let second_root = temp.path().join("second");
         first
             .clone_project(&model::CloneProject {
+                access: None,
                 origin: origin.to_string_lossy().into_owned(),
                 destination: second_root.to_string_lossy().into_owned(),
             })
@@ -126,6 +127,24 @@ fn two_projects_converge_preserving_independent_edits_assets_and_named_versions(
         pair.second.status().unwrap().head
     );
     assert_eq!(pair.first.sync_status().unwrap().state, "synced");
+    // Page History tells sessions of checkpoints from the merge that joined them.
+    let entries = pair
+        .first
+        .history(&crate::versioning::model::HistoryRequest {
+            item_id: None,
+            before: None,
+            limit: None,
+        })
+        .unwrap()
+        .entries;
+    assert_eq!(entries[0].kind, crate::versioning::model::CommitKind::Merge);
+    assert!(entries[0].message.starts_with("Merged changes:"));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.kind == crate::versioning::model::CommitKind::Checkpoint)
+    );
+    assert!(entries.iter().all(|entry| entry.device.is_some()));
     pair.close();
 }
 
@@ -191,6 +210,7 @@ fn disconnect_keeps_history_and_unrelated_origin_is_rejected() {
     let before = pair.first.status().unwrap().head;
     pair.first
         .configure_sync(&model::ConfigureSync {
+            access: None,
             origin: None,
             create: Some(false),
         })
@@ -201,13 +221,19 @@ fn disconnect_keeps_history_and_unrelated_origin_is_rejected() {
     crate::versioning::test_support::create(&unrelated, "UTC").unwrap();
     let store = History::register(&unrelated, pair.temp.path().join("user3").to_str()).unwrap();
     store.initialize().unwrap();
+    let origin = pair.origin.to_string_lossy().into_owned();
+    let refused = store
+        .configure_sync(&model::ConfigureSync {
+            access: None,
+            origin: Some(origin.clone()),
+            create: Some(false),
+        })
+        .unwrap_err()
+        .to_string();
+    // Another project is joined from the command line, which the refusal names.
     assert!(
-        store
-            .configure_sync(&model::ConfigureSync {
-                origin: Some(pair.origin.to_string_lossy().into_owned()),
-                create: Some(false)
-            })
-            .is_err()
+        refused.contains(&format!("bluink sync clone \"{origin}\" <new folder>")),
+        "{refused}"
     );
     assert!(store.sync_status().unwrap().origin.is_none());
     drop(store);
@@ -247,14 +273,14 @@ fn attachment_choices_reject_stale_preview_and_keep_both_bytes() {
     page(&pair.second, "Newer writing");
     assert!(
         pair.second
-            .prepare_file_choice(decision, &stale.expected, Selection::Both, "second")
+            .prepare_file_choice(decision, &stale.expected, Selection::Both)
             .is_err()
     );
     let preview = pair.second.preview_file(decision).unwrap();
     assert!(preview.allowed.contains(&Selection::Both));
     let (prepared, _, _) = pair
         .second
-        .prepare_file_choice(decision, &preview.expected, Selection::Both, "second")
+        .prepare_file_choice(decision, &preview.expected, Selection::Both)
         .unwrap();
     pair.second.apply_sync(&prepared).unwrap();
     sync(&pair.second);
@@ -328,7 +354,7 @@ fn rewritten_origin_stops_and_preserves_accepted_history() {
 }
 
 #[test]
-fn historical_attachment_is_downloaded_only_when_requested() {
+fn historical_attachment_is_available_after_sync_offline() {
     let pair = Pair::new();
     let note = page(&pair.first, "With history");
     let id = note["id"].as_str().unwrap();
@@ -339,15 +365,61 @@ fn historical_attachment_is_downloaded_only_when_requested() {
         .unwrap();
     sync(&pair.first);
     sync(&pair.second);
-    let estimate = pair.second.history_download().unwrap();
-    assert_eq!(estimate.reachable_bytes, 18);
-    assert_eq!(estimate.missing_bytes, 9);
+    pair.second
+        .configure_sync(&model::ConfigureSync {
+            origin: None,
+            create: None,
+            access: None,
+        })
+        .unwrap();
     let file = pair
         .second
         .historical_asset(&old.head.unwrap(), id, "cover.png")
         .unwrap();
     assert_eq!(std::fs::read(file).unwrap(), b"old image");
-    assert_eq!(pair.second.history_download().unwrap().missing_bytes, 0);
+    pair.close();
+}
+
+#[test]
+fn a_lost_push_response_is_confirmed_after_another_device_advances_the_branch() {
+    let pair = Pair::new();
+    page(&pair.first, "Published before the response was lost");
+    let head = Oid::from_str(&pair.first.checkpoint().unwrap().head.unwrap()).unwrap();
+    let repo = crate::versioning::checkpoints::open(&pair.first.root).unwrap();
+    let store = pair.first.canonical().unwrap();
+    let origin = pair.origin.to_str().unwrap();
+    let remote = transport::Remote::parse(origin).unwrap();
+    publication::record(&store, origin, head, &BTreeMap::new()).unwrap();
+    transport::push(
+        &repo,
+        &remote,
+        &transport::Exchange::default(),
+        head,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        pair.first.sync_status().unwrap().state,
+        "upload_unconfirmed"
+    );
+    sync(&pair.second);
+    page(
+        &pair.second,
+        "Published after the first device lost the response",
+    );
+    sync(&pair.second);
+    let prepared = pair.first.prepare_sync().unwrap();
+    assert_ne!(prepared.remote_head, Some(head));
+    assert!(
+        store
+            .read(|tx| Ok(
+                !tx.query_row("SELECT EXISTS(SELECT 1 FROM push_run)", [], |row| row
+                    .get::<_, bool>(0))?
+            ))
+            .unwrap()
+    );
+    drop(repo);
+    drop(store);
     pair.close();
 }
 
@@ -451,8 +523,7 @@ fn sync_acknowledges_canonical_rows_and_head_before_returning() {
             // The applied delta is already in the candidate: no capture copies
             // its rows, and acknowledgement leaves no dirty path or operation.
             let rows = tx.query_row(
-                "SELECT (SELECT count(*) FROM dirty_path)+(SELECT count(*) FROM capture)
-                +(SELECT count(*) FROM git_operation)+(SELECT count(*) FROM revision_pin WHERE owner_kind='git_capture')",
+                "SELECT (SELECT count(*) FROM dirty_path)+(SELECT count(*) FROM git_operation)",
                 [],
                 |row| row.get::<_, i64>(0),
             )?;
@@ -468,4 +539,201 @@ fn sync_acknowledges_canonical_rows_and_head_before_returning() {
     assert!(repo.find_reference("refs/bluink/pending/sync").is_err());
     drop(repo);
     pair.close();
+}
+
+/// Daily totals by day and page, and how many rows are not yet sealed.
+fn statistics(store: &History) -> (Vec<Value>, i64) {
+    store
+        .canonical()
+        .unwrap()
+        .read(|tx| {
+            let daily = tx
+                .prepare(
+                    "SELECT json_array(a.day,e.uuid,a.words_added,a.words_deleted,a.editing_events,a.tasks_completed)
+                     FROM activity_daily a JOIN entity e ON e.id=a.page_id ORDER BY a.day,e.uuid",
+                )?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect::<crate::store::Result<Vec<Value>>>()?;
+            let pending =
+                tx.query_row("SELECT count(*) FROM activity_pending", [], |row| row.get(0))?;
+            Ok((daily, pending))
+        })
+        .unwrap()
+}
+
+fn stats_files(store: &History) -> usize {
+    let repo = crate::versioning::checkpoints::open(&store.root).unwrap();
+    let head = repository::head(&repo).unwrap().unwrap();
+    repository::files(&repo, head)
+        .unwrap()
+        .keys()
+        .filter(|path| path.starts_with("stats/"))
+        .count()
+}
+
+#[test]
+fn statistics_converge_through_checkpoints_and_survive_a_project_restore() {
+    let pair = Pair::new();
+    let before = pair.first.status().unwrap().head.unwrap();
+    // Through the application's write, which counts the writing.
+    let write = |store: &History, text: &str| {
+        crate::application::item_writes::write_item_input(
+            &store.root,
+            json!({"meta":{"type":"page","title":text},"content":{"document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":text}]}]}}}),
+            None,
+            "2026-10-31",
+        )
+        .unwrap()["item"]
+            .clone()
+    };
+    let first = write(&pair.first, "Written on the first device");
+    let second = write(&pair.second, "Written on the second");
+    assert_eq!(statistics(&pair.first).1, 1);
+    sync(&pair.first);
+    sync(&pair.second);
+    sync(&pair.first);
+    let (converged, pending) = statistics(&pair.first);
+    assert_eq!(pending, 0);
+    assert_eq!(statistics(&pair.second), (converged.clone(), 0));
+    let mut expected = vec![
+        json!(["2026-10-31", first["id"], 5, 0, 1, 0]),
+        json!(["2026-10-31", second["id"], 4, 0, 1, 0]),
+    ];
+    expected.sort_by(|a, b| a[1].as_str().cmp(&b[1].as_str()));
+    assert_eq!(converged, expected);
+    assert_eq!(stats_files(&pair.first), 2);
+    // Syncing what both already hold adds nothing.
+    sync(&pair.second);
+    sync(&pair.first);
+    assert_eq!(statistics(&pair.first).0, converged);
+    assert_eq!(stats_files(&pair.second), 2);
+    // Restoring the project to before any writing returns its content, not
+    // the record of the writing.
+    let preview = pair
+        .first
+        .preview_restore(&crate::versioning::model::HistoryPreviewRequest {
+            commit_id: before.clone(),
+            item_id: None,
+        })
+        .unwrap();
+    assert!(!preview.changed_settings);
+    pair.first
+        .apply_restore(&crate::versioning::model::HistoryRestoreRequest {
+            commit_id: before,
+            item_id: None,
+            expected_head: preview.expected_head,
+            expected_generation: preview.expected_generation,
+        })
+        .unwrap();
+    assert!(
+        crate::versioning::test_support::read(&pair.first.root, first["id"].as_str().unwrap())
+            .unwrap()
+            .is_none_or(|item| item["meta"]["state"] != "active")
+    );
+    assert_eq!(statistics(&pair.first), (converged, 0));
+    assert_eq!(stats_files(&pair.first), 2);
+    pair.close();
+}
+
+fn tags_of(store: &History, id: &str) -> Vec<String> {
+    crate::store::Store::shared(&store.root)
+        .unwrap()
+        .read(|tx| crate::store::edges::tags_of(tx, id))
+        .unwrap()
+}
+
+fn set_tags(store: &History, id: &str, tags: &[&String]) {
+    let store = crate::store::Store::shared(&store.root).unwrap();
+    crate::store::edges::set_item_tags(&store, id, tags.iter().map(|tag| (*tag).clone()).collect())
+        .unwrap();
+}
+
+#[test]
+fn tag_edges_merge_as_sets_without_decisions_and_leave_deleted_notes() {
+    let pair = Pair::new();
+    let first = crate::store::Store::shared(&pair.first.root).unwrap();
+    let [a, b, c, d] = ["Alpha", "Beta", "Gamma", "Delta"].map(|name| {
+        crate::application::catalogue_writes::create_tag(&first, name)
+            .unwrap()
+            .id
+    });
+    let note = page(&pair.first, "Shared note")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let doomed = page(&pair.first, "Doomed note");
+    let doomed_id = doomed["id"].as_str().unwrap().to_owned();
+    set_tags(&pair.first, &note, &[&a, &b]);
+    set_tags(&pair.first, &doomed_id, &[&a]);
+    sync(&pair.first);
+    sync(&pair.second);
+    assert_eq!(tags_of(&pair.second, &note), {
+        let mut tags = vec![a.clone(), b.clone()];
+        tags.sort();
+        tags
+    });
+    // Each side changes the same note's tags from the same base, and one side
+    // deletes a note the other tags.
+    set_tags(&pair.first, &note, &[&a, &c]);
+    set_tags(&pair.second, &note, &[&a, &b, &d]);
+    set_tags(&pair.second, &doomed_id, &[&a, &b]);
+    let delete = crate::store::mutations::Delete {
+        id: doomed_id.clone(),
+        expected: doomed["revision"].as_str().unwrap().to_owned(),
+    };
+    first
+        .write(move |tx| crate::store::mutations::apply(tx, &[], &[delete], Some("2026-10-31")))
+        .unwrap();
+    sync(&pair.first);
+    sync(&pair.second);
+    sync(&pair.first);
+    // Added on either side and not removed on the other: Alpha stays, Beta was
+    // removed by the first, Gamma and Delta were each added by one side.
+    let mut expected = vec![a, c, d];
+    expected.sort();
+    for store in [&pair.first, &pair.second] {
+        assert_eq!(tags_of(store, &note), expected);
+        assert_eq!(tags_of(store, &doomed_id), Vec::<String>::new());
+        assert!(load_missing(store, &doomed_id));
+        assert_eq!(decision_items(store), Vec::<Value>::new());
+    }
+    assert_eq!(
+        pair.first.status().unwrap().head,
+        pair.second.status().unwrap().head
+    );
+    // The merged edge file holds exactly the merged edges.
+    let repo = crate::versioning::checkpoints::open(&pair.first.root).unwrap();
+    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+    let path = crate::domain::project::edge_files::path_for(
+        crate::domain::project::edge_files::TAG,
+        &crate::domain::project::identity::ItemId::try_from(note.as_str()).unwrap(),
+    );
+    let bytes = repo
+        .find_blob(tree.get_path(std::path::Path::new(&path)).unwrap().id())
+        .unwrap()
+        .content()
+        .to_vec();
+    let lines: Vec<String> = String::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with(&note))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines,
+        expected
+            .iter()
+            .map(|tag| format!("{note}\t{tag}"))
+            .collect::<Vec<_>>()
+    );
+    drop(tree);
+    drop((first, repo));
+    pair.close();
+}
+
+fn load_missing(store: &History, id: &str) -> bool {
+    crate::versioning::test_support::read(&store.root, id)
+        .unwrap()
+        .is_none()
 }

@@ -2,7 +2,7 @@
 // Copyright (c) 2023–2026 BluInk
 use crate::{
     domain::publication::{self, theme},
-    versioning::{Result, failure, lfs, repository},
+    versioning::{Result, failure},
 };
 use git2::{Oid, Repository};
 use serde_json::Value;
@@ -31,7 +31,7 @@ pub(super) fn config_at(repo: &Repository, commit: Oid) -> Result<Value> {
     })
 }
 
-type Themes = BTreeMap<String, BTreeMap<String, Oid>>;
+pub(crate) type Themes = BTreeMap<String, BTreeMap<String, Oid>>;
 
 fn theme_files(files: &BTreeMap<String, Oid>) -> Result<Themes> {
     let mut themes = Themes::new();
@@ -54,33 +54,27 @@ fn theme_package(repo: &Repository, id: &str, entries: &BTreeMap<String, Oid>) -
     let mut size = 0usize;
     for (name, oid) in entries {
         let blob = repo.find_blob(*oid)?;
-        let content = if repository::tracked(&format!("themes/{id}/{name}"))
-            == Some(repository::Kind::Binary)
-        {
-            let pointer = lfs::Pointer::parse(blob.content())?;
-            if pointer.fingerprint().1 > 16 * 1024 * 1024 {
-                return Err(failure("Theme file exceeds its size limit"));
-            }
-            let mut content = Vec::new();
-            pointer.copy_verified(repo.path(), &mut content)?;
-            content
-        } else {
-            blob.content().to_vec()
-        };
+        let content = blob.content();
         size = size
             .checked_add(content.len())
             .ok_or_else(|| failure("Theme size overflow"))?;
         if size > 16 * 1024 * 1024 || bytes.len() >= 256 {
             return Err(failure("Theme package exceeds its size or file limit"));
         }
-        bytes.insert(name.clone(), content);
+        bytes.insert(name.clone(), content.to_vec());
     }
     theme::validate_package(id, &bytes)?;
     Ok(())
 }
 
 fn publication_theme(repo: &Repository, themes: &Themes, oid: Oid) -> Result<()> {
-    let value: Value = serde_json::from_slice(repo.find_blob(oid)?.content())?;
+    publication_theme_of(
+        themes,
+        &serde_json::from_slice(repo.find_blob(oid)?.content())?,
+    )
+}
+
+fn publication_theme_of(themes: &Themes, value: &Value) -> Result<()> {
     if value["meta"]["type"] != "publication" {
         return Ok(());
     }
@@ -95,20 +89,33 @@ fn publication_theme(repo: &Repository, themes: &Themes, oid: Oid) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn packages(repo: &Repository, files: &BTreeMap<String, Oid>) -> Result<()> {
+/// Checks every theme package and decision attachment of a complete tree and
+/// returns its themes; each item then goes through `complete_item`, so a
+/// caller that parses every item anyway checks it from that one parse.
+pub(crate) fn complete_packages(
+    repo: &Repository,
+    files: &BTreeMap<String, Oid>,
+) -> Result<Themes> {
     let themes = theme_files(files)?;
     for (id, entries) in &themes {
         theme_package(repo, id, entries)?;
     }
-    for (path, oid) in files {
-        if path.starts_with("items/") {
-            publication_theme(repo, &themes, *oid)?;
-        }
-    }
-    Ok(())
+    decision_asset_paths(repo, files)?;
+    Ok(themes)
 }
 
-/// `base` passed `packages`. Revalidate changed theme packages and changed
+/// The checks `complete_packages` leaves to each item: a publication's theme
+/// exists and a decision's attachments are in the tree.
+pub(crate) fn complete_item(
+    files: &BTreeMap<String, Oid>,
+    themes: &Themes,
+    item: &Value,
+) -> Result<()> {
+    publication_theme_of(themes, item)?;
+    item_decision_assets(files, item)
+}
+
+/// `base` passed `complete_packages`. Revalidate changed theme packages and changed
 /// items; removing a theme rechecks every publication.
 pub(crate) fn changed_packages(
     repo: &Repository,
@@ -126,6 +133,84 @@ pub(crate) fn changed_packages(
     for (path, oid) in files {
         if path.starts_with("items/") && (removed || base.get(path) != Some(oid)) {
             publication_theme(repo, &themes, *oid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Binary file Decisions use Git object IDs. Tree entries keep those bytes
+/// reachable for transfers even when no current asset path uses them.
+pub(super) fn decision_assets(
+    proposal: &crate::domain::merge::decisions::Proposal,
+) -> Result<Vec<Oid>> {
+    use crate::domain::merge::model::Fragment;
+    use crate::versioning::repository::{self, Kind};
+    let Some(file) = proposal.file_decision() else {
+        return Ok(Vec::new());
+    };
+    if repository::tracked(&file.path) != Some(Kind::Binary) {
+        return Ok(Vec::new());
+    }
+    [
+        &file.base,
+        &file.alternatives[0].value,
+        &file.alternatives[1].value,
+    ]
+    .into_iter()
+    .filter_map(|fragment| match fragment {
+        Fragment::Present(value) => Some(value),
+        Fragment::Missing => None,
+    })
+    .map(|value| {
+        Ok(Oid::from_str(
+            value
+                .as_str()
+                .ok_or_else(|| failure("Invalid Decision attachment"))?,
+        )?)
+    })
+    .collect()
+}
+
+pub(crate) fn check_decision_assets(
+    repo: &Repository,
+    files: &BTreeMap<String, Oid>,
+    base: &BTreeMap<String, Oid>,
+) -> Result<()> {
+    let recheck = base
+        .iter()
+        .any(|(path, oid)| path.starts_with("decision-assets/") && files.get(path) != Some(oid));
+    decision_asset_paths(repo, files)?;
+    for (path, oid) in files {
+        if path.starts_with("items/") && (recheck || base.get(path) != Some(oid)) {
+            item_decision_assets(
+                files,
+                &serde_json::from_slice(repo.find_blob(*oid)?.content())?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn decision_asset_paths(repo: &Repository, files: &BTreeMap<String, Oid>) -> Result<()> {
+    for (path, oid) in files {
+        if let Some(name) = path.strip_prefix("decision-assets/") {
+            if *oid != Oid::from_str(name)? {
+                return Err(failure(
+                    "Decision attachment path does not match its Git object",
+                ));
+            }
+            repo.find_blob(*oid)?;
+        }
+    }
+    Ok(())
+}
+
+fn item_decision_assets(files: &BTreeMap<String, Oid>, item: &Value) -> Result<()> {
+    if item["meta"]["type"] == "conflict" {
+        for asset in decision_assets(&crate::domain::merge::decisions::read(item)?.proposal)? {
+            if files.get(&format!("decision-assets/{asset}")) != Some(&asset) {
+                return Err(failure("Decision attachment is absent from the checkpoint"));
+            }
         }
     }
     Ok(())

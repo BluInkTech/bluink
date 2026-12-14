@@ -228,9 +228,7 @@ impl Job {
         reason = "Keep job and registry state guarded through lifecycle updates and notifications."
     )]
     fn attempt(&self, action: impl FnOnce() -> Result<()>) {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
-            .unwrap_or_else(|_| Err(internal_message("Export generation panicked.")));
-        if let Err(error) = outcome {
+        if let Err(error) = action() {
             let mut state = recover_for_cleanup(&self.state);
             if state.state != State::Cancelled {
                 let phase = state.phase;
@@ -315,10 +313,20 @@ impl Job {
             SourceKind::Publication => {
                 self.phase("Resolving page selections");
                 let resolution = self.measuring("resolve");
-                let inputs = super::resolve_inputs(&context.root, &request.id)?;
+                let inputs =
+                    super::resolve_inputs_with(&context.root, &request.id, request.draft.as_ref())?;
                 drop(resolution);
                 self.phase("Validating pages, links, and assets");
                 let _validation = self.measuring("validate");
+                if let Some(draft) = &request.draft {
+                    return Ok(Plan::Publication(Box::new(super::plan_draft(
+                        &context.root,
+                        &request.id,
+                        draft,
+                        request.format,
+                        &inputs,
+                    )?)));
+                }
                 Ok(Plan::Publication(Box::new(super::plan_resolved(
                     &context.root,
                     &request.id,
@@ -803,6 +811,12 @@ impl Manager {
     )]
     pub(crate) fn start(&self, request: JobRequest) -> Result<JobId> {
         let job = self.fresh(&request.job_id)?;
+        // A checked draft isn't what is saved, so it is never generated.
+        if job.request.draft.is_some() {
+            return Err(Error::InvalidRequest(
+                "Save the publication, then generate it.".to_owned(),
+            ));
+        }
         let mut state = lock(&job.state)?;
         if state.state != State::Prepared {
             return Err(internal_message(
@@ -1488,21 +1502,6 @@ mod tests {
         shutdown.join().unwrap();
         assert!(!output.exists());
         second.stop();
-    }
-
-    #[test]
-    fn a_panicking_render_is_failed_and_its_tracked_output_is_removed() {
-        let manager = Manager::default();
-        let job = job(&manager, State::Rendering);
-        let output = recover_for_cleanup(&job.state).output.clone().unwrap();
-        let work = Work::begin(&job, &mut recover_for_cleanup(&job.state));
-        job.attempt(|| panic!("injected render failure"));
-        assert_eq!(recover_for_cleanup(&job.state).state, State::Failed);
-        assert!(output.exists());
-        drop(work);
-        assert!(!output.exists());
-        assert_eq!(recover_for_cleanup(&job.state).busy, 0);
-        manager.stop();
     }
 
     #[test]

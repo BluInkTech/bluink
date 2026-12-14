@@ -1,19 +1,83 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
 
-//! Version one has no predecessors. Future upgrades are ordered, forward-only,
+//! Upgrades are ordered, forward-only,
 //! protected by a verified private snapshot, and atomic before startup opens UI.
 use super::{Error, Result, SCHEMA_VERSION, location, snapshot};
-use crate::{
-    store::io::{self, LockMode},
-    versioning::checkpoints,
-};
+use crate::{store::io, versioning::checkpoints};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 
-// Schema one has no supported predecessor. Add a contiguous step here when a
-// subsequent release first upgrades existing canonical author data.
-const STEPS: &[Step] = &[];
+/// The step of a schema upgrade in progress, by project root. An upgrade
+/// copies and checks the whole database, which takes minutes for a large
+/// project, so startup reports each step instead of looking stuck.
+static PROGRESS: OnceLock<Mutex<HashMap<PathBuf, &'static str>>> = OnceLock::new();
+
+/// Backing up the database before it changes.
+pub(crate) const BACKING_UP: &str = "Backing up the project before an upgrade";
+/// Checking the backup's integrity before relying on it.
+pub(crate) const CHECKING_BACKUP: &str = "Checking the upgrade backup";
+/// Applying the forward steps.
+pub(crate) const UPGRADING: &str = "Upgrading the project database";
+/// Checking the upgraded database before it is published.
+pub(crate) const CHECKING_UPGRADE: &str = "Checking the upgraded project";
+
+/// The upgrade step under way for this project, if one is.
+pub(crate) fn progress(root: &Path) -> Option<&'static str> {
+    PROGRESS
+        .get()?
+        .lock()
+        .ok()?
+        .get(&location::validate(root).ok()?)
+        .copied()
+}
+
+fn report(root: &Path, step: Option<&'static str>) {
+    // Keyed by the validated root, as `progress` looks it up.
+    let root = location::validate(root).unwrap_or_else(|_| root.to_owned());
+    let Ok(mut steps) = PROGRESS.get_or_init(Mutex::default).lock() else {
+        return;
+    };
+    match step {
+        Some(step) => steps.insert(root, step),
+        None => steps.remove(&root),
+    };
+}
+
+/// Clears the reported step when the upgrade ends, however it ends.
+struct Reporting<'a>(&'a Path);
+
+impl Drop for Reporting<'_> {
+    fn drop(&mut self) {
+        report(self.0, None);
+    }
+}
+
+const STEPS: &[Step] = &[
+    Step {
+        from: 1,
+        to: 2,
+        apply: add_page_facet_counts,
+    },
+    Step {
+        from: 2,
+        to: 3,
+        apply: add_tag_names,
+    },
+];
+
+fn add_page_facet_counts(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("page_facet_schema.sql"))?;
+    super::query::rebuild_page_counts(tx)
+}
+
+fn add_tag_names(tx: &Transaction<'_>) -> Result<()> {
+    Ok(tx.execute_batch(include_str!("tag_name_schema.sql"))?)
+}
 
 /// Inspect in read-only mode before opening a writer or creating a backup.
 pub(super) fn before_open(root: &Path, path: &Path) -> Result<()> {
@@ -28,6 +92,7 @@ fn upgrade(root: &Path, path: &Path, target: i64, steps: &[Step]) -> Result<()> 
         return Ok(());
     }
     let chain = forward_chain(current, target, steps)?;
+    let _reporting = Reporting(root);
     // Resume a previously verified migration snapshot. A missing or damaged
     // protected snapshot fails closed and remains available for recovery.
     let pending = connection.query_row(
@@ -37,6 +102,7 @@ fn upgrade(root: &Path, path: &Path, target: i64, steps: &[Step]) -> Result<()> 
     ).optional()?;
     drop(connection);
     let prepared = if let Some((pin, path)) = pending {
+        report(root, Some(CHECKING_BACKUP));
         let saved = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Prepared {
             snapshot: snapshot::verify_schema(&saved, &pin, current)?,
@@ -63,6 +129,24 @@ fn forward_chain(current: i64, target: i64, steps: &[Step]) -> Result<&[Step]> {
     let chain = &steps[start..];
     validate_steps(current, target, chain)?;
     Ok(chain)
+}
+
+/// A verified backup already protects the original database. Its unpublished
+/// destination can apply the same forward steps inside the restore transaction.
+pub(super) fn restore_steps(version: i64) -> Result<&'static [Step]> {
+    if version == SCHEMA_VERSION {
+        Ok(&[])
+    } else {
+        forward_chain(version, SCHEMA_VERSION, STEPS)
+    }
+}
+
+pub(super) fn apply_steps(tx: &Transaction<'_>, steps: &[Step]) -> Result<()> {
+    for step in steps {
+        (step.apply)(tx)?;
+        tx.pragma_update(None, "user_version", step.to)?;
+    }
+    Ok(())
 }
 
 pub(super) fn require_current(connection: &Connection) -> Result<()> {
@@ -98,7 +182,7 @@ pub(crate) fn prepare(
 ) -> Result<Prepared> {
     let root = location::validate(root)?;
     let history = checkpoints::open(&root).map_err(|error| Error::Invalid(error.to_string()))?;
-    let _lease = io::lock_file(&history.path().join("bluink.lock"), LockMode::Exclusive)
+    let _lease = io::lock_file(&history.path().join("bluink.lock"))
         .map_err(|error| Error::Invalid(format!("{error:#}")))?;
     let path = root.join(super::DATABASE_NAME);
     let mut connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -111,11 +195,13 @@ pub(crate) fn prepare(
         rusqlite::params![
             pin,
             destination.to_string_lossy(),
-            chrono::Utc::now().timestamp_millis()
+            crate::time::epoch_millis(jiff::Timestamp::now())
         ],
     )?;
     transaction.commit()?;
+    report(&root, Some(BACKING_UP));
     let saved = snapshot::create_database(&path, &pin, destination, version)?;
+    report(&root, Some(CHECKING_BACKUP));
     let copy = Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if snapshot::verify_schema(&copy, &pin, version)? != saved {
         return Err(Error::Invalid(
@@ -134,8 +220,9 @@ pub(crate) fn prepare(
 pub(crate) fn apply(root: &Path, prepared: &Prepared, steps: &[Step], target: i64) -> Result<()> {
     let root = location::validate(root)?;
     let history = checkpoints::open(&root).map_err(|error| Error::Invalid(error.to_string()))?;
-    let _lease = io::lock_file(&history.path().join("bluink.lock"), LockMode::Exclusive)
+    let _lease = io::lock_file(&history.path().join("bluink.lock"))
         .map_err(|error| Error::Invalid(format!("{error:#}")))?;
+    report(&root, Some(CHECKING_BACKUP));
     let old = Connection::open_with_flags(&prepared.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if snapshot::verify_schema(
         &old,
@@ -161,10 +248,9 @@ pub(crate) fn apply(root: &Path, prepared: &Prepared, steps: &[Step], target: i6
             "Git history changed after the migration snapshot; retry preparation.".to_owned(),
         ));
     }
-    for step in steps {
-        (step.apply)(&transaction)?;
-        transaction.pragma_update(None, "user_version", step.to)?;
-    }
+    report(&root, Some(UPGRADING));
+    apply_steps(&transaction, steps)?;
+    report(&root, Some(CHECKING_UPGRADE));
     snapshot::verify_schema(&transaction, &prepared.snapshot.maintenance_pin, target)?;
     // Publish the verified schema and release its protection atomically. A
     // crash leaves either the old schema and pin, or the completed upgrade.

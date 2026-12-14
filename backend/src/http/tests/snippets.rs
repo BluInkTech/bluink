@@ -114,46 +114,55 @@ fn snippets_preserve_named_identity_revisions_usages_and_storage_error_responses
         f.call("read_snippet", json!({"id":"source"}))["paragraph"],
         updated["paragraph"]
     );
-    assert!(
-        f.error(
-            "create_snippet",
-            json!({"id":"source","paragraph":paragraph("Reuse key")}),
-            StatusCode::BAD_REQUEST
-        )
-        .contains("already exists")
-    );
     assert!(f.error("update_snippet",json!({"id":"source","revision":archived["revision"],"paragraph":paragraph("Edit archived")}),StatusCode::BAD_REQUEST).contains("archived"));
     assert_eq!(
         f.call("query_snippets", json!({})),
         json!({"items":[],"count":0})
     );
+    // Restore brings it back as it was; archived again, a new snippet may take its key.
+    let restored = f.call(
+        "restore_snippet",
+        json!({"id":"source","revision":archived["revision"]}),
+    );
+    assert_eq!(restored["state"], "active");
+    assert_eq!(restored["paragraph"], updated["paragraph"]);
+    let rearchived = f.call(
+        "archive_snippet",
+        json!({"id":"source","revision":restored["revision"]}),
+    );
+    let reused = f.call(
+        "create_snippet",
+        json!({"id":"source","paragraph":paragraph("Reuse key")}),
+    );
+    assert_eq!(reused["state"], "active");
+    assert_eq!(reused["paragraph"], paragraph("Reuse key"));
+    assert_eq!(reused["id"], rearchived["id"]);
     let db = rusqlite::Connection::open(f.root.path().join(crate::store::DATABASE_NAME)).unwrap();
-    db.execute_batch("ALTER TABLE body RENAME TO unavailable_body")
+    db.execute_batch("ALTER TABLE item_body RENAME TO unavailable_body")
         .unwrap();
     for (name, body) in [
         ("read_snippet", json!({"id":"source"})),
         (
             "update_snippet",
-            json!({"id":"source","revision":archived["revision"],"paragraph":paragraph("Changed")}),
+            json!({"id":"source","revision":reused["revision"],"paragraph":paragraph("Changed")}),
         ),
         (
             "archive_snippet",
-            json!({"id":"source","revision":archived["revision"]}),
+            json!({"id":"source","revision":reused["revision"]}),
         ),
     ] {
         f.error(name, body, StatusCode::INTERNAL_SERVER_ERROR);
     }
-    db.execute_batch("ALTER TABLE unavailable_body RENAME TO body")
+    db.execute_batch("ALTER TABLE unavailable_body RENAME TO item_body")
         .unwrap();
-    assert_eq!(f.call("read_snippet", json!({"id":"source"})), archived);
+    assert_eq!(f.call("read_snippet", json!({"id":"source"})), reused);
 }
 
 #[test]
 fn snippets_reject_invalid_keys_dependencies_and_formatting_and_isolate_namespaces() {
     let f = Fixture::new(true);
-    for kind in ["tag", "label"] {
-        f.call("create_facet", json!({"kind":kind,"key":"shared"}));
-    }
+    f.call("create_facet", json!({"key":"shared"}));
+    f.tag("shared");
     f.call(
         "create_snippet",
         json!({"id":"shared","paragraph":paragraph("Different record")}),

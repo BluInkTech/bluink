@@ -6,7 +6,7 @@ use crate::domain::project::query::{
     Comparison, Polarity, Predicate, QueryDocument, StatePredicate, TextMode,
 };
 use crate::domain::project::types::MetadataFieldValueType as Type;
-use crate::store::{Error, Result, normalize};
+use crate::store::{Error, Result, activity::COMPLETED_NOTE_DAYS, normalize};
 
 impl Compiler {
     pub(super) fn conditions(&mut self, document: &QueryDocument) -> Result<String> {
@@ -75,17 +75,12 @@ impl Compiler {
     fn predicate(&mut self, predicate: &Predicate, required: bool) -> Result<String> {
         Ok(match predicate {
             Predicate::Text { value, mode } => self.text(value, *mode, None, required),
-            Predicate::Tag { key } => self.relation("tag", Some(key), true),
+            // Tags are matched by their item ID, labels by their key.
+            Predicate::Tag { id } => self.relation("tag", Some(id), false),
             Predicate::Label { key } => self.relation("label", Some(key), true),
             Predicate::Is {
                 value: StatePredicate::Archived,
             } => "i.state='archived'".into(),
-            Predicate::Is {
-                value: StatePredicate::Pinned,
-            } => {
-                let scope = self.pin_scope.clone();
-                self.relation("pin", scope.as_deref(), false)
-            }
             Predicate::Has { field } => self.presence(field)?,
             Predicate::Field {
                 field,
@@ -98,15 +93,24 @@ impl Compiler {
     fn presence(&mut self, field: &str) -> Result<String> {
         match field {
             "type" | "state" | "id" | "created" | "modified" => Ok("1".into()),
-            "tag" | "label" => Ok(self.relation(field, None, true)),
+            "tag" => Ok(self.relation(field, None, false)),
+            "label" => Ok(self.relation(field, None, true)),
             "link" | "reference" => {
                 let links = self.relation("reference", None, false);
                 Ok(format!("({links} OR {})", self.property_links(None)))
             }
-            "completed" => Ok("EXISTS(SELECT 1 FROM task_projection t WHERE t.item_id=i.id AND t.completed_ms IS NOT NULL)".into()),
+            "completed" => Ok(completion("task.completed_ms IS NOT NULL", Some("1"))),
             // A page has open tasks when any is open, and progress when it has any task.
             "open_tasks" => Ok(format!("{}>0", task_fact(field).unwrap_or("0"))),
-            "task_progress" => Ok(format!("{} IS NOT NULL", task_fact(field).unwrap_or("NULL"))),
+            "task_progress" => Ok(format!(
+                "{} IS NOT NULL",
+                task_fact(field).unwrap_or("NULL")
+            )),
+            "due_or_start" => {
+                let due = self.presence("due_date")?;
+                let start = self.presence("start_date")?;
+                Ok(format!("({due} OR {start})"))
+            }
             "title" | "body" => Err(Error::Invalid(format!(
                 "Presence checks are not supported for `{field}`."
             ))),
@@ -137,15 +141,15 @@ impl Compiler {
                 Ok(format!("i.{column}{compare}{value}"))
             }
             "tag" | "label" if operator == Comparison::Match => {
-                Ok(self.relation(field, Some(value), true))
+                Ok(self.relation(field, Some(value), field == "label"))
             }
             "link" | "reference" if operator == Comparison::Match => {
                 let links = self.relation("reference", Some(value), false);
                 Ok(format!("({links} OR {})", self.property_links(Some(value))))
             }
             "tag" | "label" | "link" | "reference" => {
-                let named = matches!(field, "tag" | "label");
-                let kind = self.bind(if named { field } else { "reference" }.to_owned());
+                let named = field == "label";
+                let kind = self.bind(if field == "link" { "reference" } else { field }.to_owned());
                 let value = self.bind(value.to_owned());
                 let column = if named { "named_key" } else { "uuid" };
                 let namespace = if named {
@@ -184,11 +188,22 @@ impl Compiler {
                 self.date(&format!("i.{field}_ms"), Type::Timestamp, operator, value)
             }
             "completed" => {
-                let expression =
-                    self.date("task.completed_ms", Type::Timestamp, operator, value)?;
-                Ok(format!(
-                    "EXISTS(SELECT 1 FROM task_projection task WHERE task.item_id=i.id AND {expression})"
-                ))
+                let task = self.date("task.completed_ms", Type::Timestamp, operator, value)?;
+                // Note activity is recorded at civil-day precision.
+                let note = if value.contains('T') {
+                    None
+                } else {
+                    Some(self.completion_day(operator, value)?)
+                };
+                Ok(completion(&task, note.as_deref()))
+            }
+            // A task's due date, or its start date when it has none: when it
+            // next asks for attention, so Upcoming can hold what starts later.
+            "due_or_start" => {
+                let due = self.metadata("due_date", operator, value)?;
+                let has_due = self.presence("due_date")?;
+                let start = self.metadata("start_date", operator, value)?;
+                Ok(format!("({due} OR (NOT {has_due} AND {start}))"))
             }
             "open_tasks" | "task_progress" => {
                 let value = value
@@ -268,10 +283,25 @@ impl Compiler {
             let offset = token.position - first_position;
             predicates.push(format!("EXISTS(SELECT 1 FROM field_token tn WHERE tn.item_id=t0.item_id AND tn.field_id=t0.field_id AND tn.position=t0.position+{offset} AND tn.term={term})"));
         }
-        format!(
-            "i.id IN (SELECT t0.item_id FROM field_token t0 WHERE {})",
-            predicates.join(" AND ")
-        )
+        let phrase = predicates.join(" AND ");
+        if tokens.len() > 1 {
+            // An identical stored value already contains the phrase. Use the
+            // value index for those owners and check positions only for the rest.
+            let literal = self.bind(value.to_owned());
+            let exact = format!(
+                "SELECT item_id FROM field_value WHERE field_id={field_id} AND text_value={literal}"
+            );
+            // Skip the token index entirely when every searchable value is
+            // identical. Each range can stop at its first different value.
+            let other =
+                format!("SELECT 1 FROM field_value WHERE field_id={field_id} AND text_value");
+            return format!(
+                "i.id IN ({exact} UNION ALL SELECT t0.item_id FROM field_token t0
+                 WHERE (EXISTS({other}<{literal}) OR EXISTS({other}>{literal}))
+                   AND t0.item_id NOT IN ({exact}) AND {phrase})"
+            );
+        }
+        format!("i.id IN (SELECT t0.item_id FROM field_token t0 WHERE {phrase})")
     }
 
     fn text(
@@ -400,6 +430,19 @@ impl Compiler {
         // phrase checks do not repeatedly walk its complete postings list.
         self.ctes.push(format!("{name} AS MATERIALIZED (SELECT doc,col,offset FROM item_fts_terms WHERE term={term} AND doc IN (SELECT rowid FROM {matched}){column})"));
         name
+    }
+}
+
+fn completion(task: &str, note: Option<&str>) -> String {
+    let task =
+        format!("EXISTS(SELECT 1 FROM task_projection task WHERE task.item_id=i.id AND {task})");
+    match note {
+        Some(note) => format!(
+            "({task} OR (i.type='page' AND EXISTS(
+                SELECT 1 FROM ({COMPLETED_NOTE_DAYS}) activity WHERE activity.page_id=i.id AND {note}
+            )))"
+        ),
+        None => task,
     }
 }
 

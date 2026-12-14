@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! An explicit Git import binds to immutable objects and holds the pruning lease.
-use crate::versioning::{self, failure, lfs, repository, transport};
+use crate::versioning::{self, failure, repository};
 use crate::{
-    store::io::{self, LockMode},
+    store::io,
     store::{self, portable::Source},
 };
 use git2::{Oid, Repository};
@@ -19,6 +19,7 @@ pub(crate) struct GitSource {
     head: Oid,
     files: BTreeMap<String, Oid>,
     refs: BTreeMap<String, Oid>,
+    fetched: bool,
 }
 
 fn storage<T>(result: versioning::Result<T>) -> store::Result<T> {
@@ -29,8 +30,18 @@ impl GitSource {
     /// `directory` is an existing bare repository, for example a verified clone
     /// or another project's history.git. This never imports uncheckpointed saves.
     pub(crate) fn open(directory: &Path) -> versioning::Result<Self> {
+        Self::open_with(directory, false)
+    }
+
+    /// `directory` is a stage this process has just fetched and validated, so
+    /// its packs are adopted as they are rather than indexed again.
+    pub(in crate::versioning) fn open_fetched(directory: &Path) -> versioning::Result<Self> {
+        Self::open_with(directory, true)
+    }
+
+    fn open_with(directory: &Path, fetched: bool) -> versioning::Result<Self> {
         let repo = Repository::open_bare(directory)?;
-        let lease = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let lease = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         let head = repo.refname_to_id(repository::BRANCH)?;
         let files = repository::files(&repo, head)?;
@@ -72,6 +83,7 @@ impl GitSource {
             head,
             files,
             refs,
+            fetched,
         })
     }
 
@@ -89,40 +101,19 @@ impl GitSource {
         }
         super::initialize(destination)?;
         let to = super::open(destination)?;
-        crate::versioning::packing::copy_objects(&self.repo, &to)?;
-        let heads = self
-            .refs
-            .values()
-            .filter_map(|oid| {
-                self.repo
-                    .find_object(*oid, None)
-                    .ok()?
-                    .peel_to_commit()
-                    .ok()
-                    .map(|commit| commit.id())
-            })
-            .collect::<Vec<_>>();
-        for pointer in transport::local_inventory(&self.repo, &heads)? {
-            if let Some(path) = pointer.available_path(self.repo.path())? {
-                lfs::receive(to.path(), &pointer, &mut File::open(path)?)?;
-            }
-        }
-        // Missing historical objects remain explicitly unavailable. Every binary
-        // referenced by the imported current tree is required before publishing.
-        for path in self
-            .files
-            .keys()
-            .filter(|path| repository::tracked(path) == Some(repository::Kind::Binary))
-        {
-            let pointer = lfs::Pointer::parse(&self.bytes(path)?)?;
-            pointer.verified_path(to.path())?;
+        if self.fetched {
+            crate::versioning::packing::adopt_objects(&self.repo, &to)?;
+        } else {
+            crate::versioning::packing::copy_objects(&self.repo, &to)?;
         }
         for (name, oid) in &self.refs {
             to.find_object(*oid, None)?;
             to.reference(name, *oid, false, "Bluink Git import")?;
         }
-        if let Ok(remote) = self.repo.find_remote("origin") {
-            to.remote("origin", remote.url()?)?;
+        if let Ok(remote) = self.repo.find_remote("origin")
+            && let Ok(destination) = super::super::transport::Remote::parse(remote.url()?)
+        {
+            to.remote("origin", &destination.url()?)?;
         }
         Ok(Some(self.head.to_string()))
     }
@@ -142,16 +133,10 @@ impl Source for GitSource {
     }
     fn open_asset(&self, path: &str) -> store::Result<File> {
         storage((|| {
-            let bytes = self.bytes(path)?;
-            if repository::tracked(path) == Some(repository::Kind::Binary) {
-                let pointer = lfs::Pointer::parse(&bytes)?;
-                Ok(File::open(pointer.verified_path(self.repo.path())?)?)
-            } else {
-                let mut file = tempfile::tempfile()?;
-                file.write_all(&bytes)?;
-                file.rewind()?;
-                Ok(file)
-            }
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&self.bytes(path)?)?;
+            file.rewind()?;
+            Ok(file)
         })())
     }
     fn seed_history(&self, destination: &Path) -> store::Result<Option<String>> {

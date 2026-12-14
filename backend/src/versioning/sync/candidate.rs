@@ -7,7 +7,7 @@ use crate::domain::merge::{
     model::{Context, Source},
     validation::{Snapshot, Snapshots},
 };
-use crate::domain::project::{self, identity::ItemId};
+use crate::domain::project::{self, edge_files, identity::ItemId};
 use crate::versioning::{Result, failure};
 use git2::{Oid, Repository};
 use serde_json::Value;
@@ -57,22 +57,11 @@ pub(super) fn captured<'a>(
 
 fn source(repo: &Repository, oid: Oid) -> Result<Source> {
     let commit = repo.find_commit(oid)?;
-    let device = device_name(&commit).to_owned();
     Ok(Source::Commit {
         id: oid.to_string(),
         committer_time: commit.time().seconds(),
-        device,
+        device: crate::versioning::model::commit_device(&commit),
     })
-}
-
-pub(super) fn device_name<'a>(commit: &'a git2::Commit<'_>) -> &'a str {
-    commit
-        .message()
-        .unwrap_or_default()
-        .lines()
-        .find_map(|line| line.strip_prefix("Bluink-Device-Name: "))
-        .filter(|name| !name.is_empty() && name.len() <= 160 && !name.chars().any(char::is_control))
-        .unwrap_or("another device")
 }
 
 pub(super) fn put(
@@ -143,6 +132,12 @@ pub(super) fn merge(
         [b, l, r],
         &mut files,
     )?);
+    for proposal in &proposals {
+        for oid in super::validation::decision_assets(proposal)? {
+            repo.find_blob(oid)?;
+            files.insert(format!("decision-assets/{oid}"), oid);
+        }
+    }
     let item_proposals = replay_files(repo, &mut files, proposals, timezone)?;
     repair(
         repo,
@@ -155,7 +150,95 @@ pub(super) fn merge(
         &changed,
         item_proposals,
     )?;
+    drop_deleted_sources(repo, [b, l, r], &mut files)?;
     Ok(files)
+}
+
+/// Membership merges as a set, line by line, so it never needs a Decision.
+/// One side unchanged: keep the other side's exact blob. A merged bucket
+/// without edges has no file.
+fn merge_edge_file(
+    repo: &Repository,
+    path: String,
+    [bo, lo, ro]: [Option<&Oid>; 3],
+    files: &mut BTreeMap<String, Oid>,
+) -> Result<()> {
+    let selected = if lo == ro || ro == bo {
+        lo.copied()
+    } else if lo == bo {
+        ro.copied()
+    } else {
+        let (_, bucket) =
+            edge_files::parse_path(&path).ok_or_else(|| failure("Invalid edge file path"))?;
+        let merged = merge::value::members_merge(
+            &edges(repo, bo, &bucket)?,
+            &edges(repo, lo, &bucket)?,
+            &edges(repo, ro, &bucket)?,
+        );
+        (!merged.is_empty())
+            .then(|| repo.blob(&edge_files::encode(&merged)))
+            .transpose()?
+    };
+    if let Some(oid) = selected {
+        files.insert(path, oid);
+    } else {
+        files.remove(&path);
+    }
+    Ok(())
+}
+
+/// The edges in an edge file blob, or none when the file is absent.
+fn edges(repo: &Repository, oid: Option<&Oid>, bucket: &str) -> Result<BTreeSet<edge_files::Edge>> {
+    oid.map_or_else(
+        || Ok(BTreeSet::new()),
+        |oid| {
+            edge_files::decode(repo.find_blob(*oid)?.content(), bucket)
+                .map_err(|error| failure(format!("Invalid edge file: {error}")))
+        },
+    )
+}
+
+/// A note deleted on one side loses the edges the other side gave it: drop
+/// every edge whose source was an item in any input but is not in the result.
+fn drop_deleted_sources(
+    repo: &Repository,
+    sources: [&BTreeMap<String, Oid>; 3],
+    files: &mut BTreeMap<String, Oid>,
+) -> Result<()> {
+    let mut deleted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in sources.iter().flat_map(|files| files.keys()) {
+        if path.starts_with("items/") && !files.contains_key(path) {
+            let id = Path::new(path)
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .ok_or_else(|| failure("Invalid item path"))?;
+            let identity = ItemId::try_from(id)?;
+            deleted
+                .entry(identity.bucket())
+                .or_default()
+                .insert(id.to_owned());
+        }
+    }
+    for (bucket, ids) in deleted {
+        for kind in edge_files::KINDS {
+            let path = edge_files::path(kind, &bucket);
+            let Some(oid) = files.get(&path) else {
+                continue;
+            };
+            let mut current = edges(repo, Some(oid), &bucket)?;
+            let before = current.len();
+            current.retain(|(source, _)| !ids.contains(source));
+            if current.len() == before {
+                continue;
+            }
+            if current.is_empty() {
+                files.remove(&path);
+            } else {
+                files.insert(path, repo.blob(&edge_files::encode(&current))?);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn merge_paths(
@@ -222,6 +305,27 @@ fn merge_paths(
                 None => {
                     files.remove(&path);
                 }
+            }
+        } else if edge_files::parse_path(&path).is_some() {
+            merge_edge_file(repo, path, [bo, lo, ro], files)?;
+        } else if path.starts_with("decision-assets/") {
+            let oid = lo
+                .or(ro)
+                .or(bo)
+                .copied()
+                .ok_or_else(|| failure("Missing Decision attachment"))?;
+            files.insert(path, oid);
+        } else if path.starts_with("stats/") {
+            // Stats records only accumulate: each has a fresh path and never
+            // changes, so the merge is their union.
+            let selected = match (lo, ro) {
+                (Some(l), Some(r)) if l != r => {
+                    return Err(failure("A statistics record differs between devices"));
+                }
+                (l, r) => l.or(r).or(bo),
+            };
+            if let Some(oid) = selected {
+                files.insert(path, *oid);
             }
         } else {
             let selected = if lo == ro || ro == bo {

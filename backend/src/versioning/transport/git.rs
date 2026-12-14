@@ -2,9 +2,9 @@
 // Copyright (c) 2023–2026 BluInk
 
 use super::super::{Result, failure};
-use super::{Auth, Remote};
+use super::{Exchange, Remote};
 use git2::{Oid, RemoteCallbacks, Repository};
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 pub(crate) struct Fetched {
     pub(crate) head: Option<Oid>,
@@ -13,30 +13,62 @@ pub(crate) struct Fetched {
 
 const VERSIONS: &str = "refs/tags/bluink/versions/";
 
-/// Progress, cancellation and push results. Credentials and host trust belong
-/// to the Bluink transports, which receive them through `smart::with_operation`.
-pub(super) fn callbacks(auth: &Auth) -> RemoteCallbacks<'_> {
+fn callbacks<'a>(remote: &'a Remote, exchange: &'a Exchange) -> RemoteCallbacks<'a> {
     let mut callbacks = RemoteCallbacks::new();
-    // Progress callbacks run only while data arrives, so they cannot detect a
-    // stall; a total limit would only abort large transfers that are progressing.
-    callbacks.transfer_progress(move |_| auth.check_cancelled().is_ok());
-    callbacks.sideband_progress(move |_| auth.check_cancelled().is_ok());
-    callbacks.push_negotiation(move |_| {
-        auth.check_cancelled()
-            .map_err(|_| git2::Error::from_str("Synchronization cancelled"))
-    });
-    callbacks.push_update_reference(|_, status| {
-        if status.is_some() {
-            Err(git2::Error::new(
-                git2::ErrorCode::NotFastForward,
-                git2::ErrorClass::Callback,
-                "Push rejected; fetch and retry without force",
-            ))
-        } else {
-            Ok(())
+    callbacks.transfer_progress(move |_| exchange.check_cancelled().is_ok());
+    callbacks.sideband_progress(move |_| exchange.check_cancelled().is_ok());
+    callbacks.push_negotiation(move |updates| {
+        exchange
+            .check_cancelled()
+            .map_err(|_| git2::Error::from_str("Synchronization cancelled"))?;
+        for update in updates {
+            if update.dst_refname()?.starts_with(VERSIONS)
+                && !update.src().is_zero()
+                && update.src() != update.dst()
+            {
+                return Err(git2::Error::from_str(
+                    "A named version differs on the destination",
+                ));
+            }
         }
+        Ok(())
     });
+    if let Remote::Network(destination) = remote {
+        let mut attempted = false;
+        callbacks.credentials(move |requested, _, allowed| {
+            if attempted
+                || url::Url::parse(requested).ok().as_ref() != Some(destination)
+                || !allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+            {
+                return Err(git2::Error::new(
+                    git2::ErrorCode::Auth,
+                    git2::ErrorClass::Callback,
+                    "Authentication rejected",
+                ));
+            }
+            attempted = true;
+            let access = exchange.access.as_ref().ok_or_else(|| {
+                git2::Error::new(
+                    git2::ErrorCode::Auth,
+                    git2::ErrorClass::Callback,
+                    "Access token required",
+                )
+            })?;
+            git2::Cred::userpass_plaintext(&access.username, &access.token)
+        });
+    }
     callbacks
+}
+
+fn connection<'a>(repo: &'a Repository, remote: &Remote) -> Result<git2::Remote<'a>> {
+    let url = remote.url()?;
+    let connection = repo.remote_anonymous(&url)?;
+    if connection.url()? != url || connection.pushurl()?.is_some_and(|push| push != url) {
+        return Err(failure(
+            "A Git URL rewrite changed the configured destination",
+        ));
+    }
+    Ok(connection)
 }
 
 fn check_local(remote: &Remote) -> Result<()> {
@@ -48,35 +80,42 @@ fn check_local(remote: &Remote) -> Result<()> {
     Ok(())
 }
 
-fn advertised(repo: &Repository, remote: &Remote, auth: &Auth) -> Result<Fetched> {
-    auth.check_cancelled()?;
+pub(crate) fn fetch(repo: &Repository, remote: &Remote, exchange: &Exchange) -> Result<Fetched> {
+    exchange.check_cancelled()?;
     check_local(remote)?;
-    super::register()?;
-    let mut connection = repo.remote_anonymous(&remote.url()?)?;
-    let heads = super::smart::with_operation(remote, auth, || -> Result<Vec<(String, Oid)>> {
-        let connected = connection
-            .connect_auth(git2::Direction::Fetch, Some(callbacks(auth)), None)
-            .map_err(|error| diagnose(remote, auth, error, false))?;
-        Ok(connected
-            .list()
-            .map_err(safe_git_error)?
-            .iter()
-            .map(|head| (head.name().to_owned(), head.oid()))
-            .collect())
-    })?;
+    let mut connection = connection(repo, remote)?;
+    let mut options = git2::FetchOptions::new();
+    options
+        .remote_callbacks(callbacks(remote, exchange))
+        .download_tags(git2::AutotagOption::None)
+        .follow_redirects(git2::RemoteRedirect::None);
+    connection
+        .download(
+            &[
+                "+refs/heads/main:refs/bluink/incoming/main",
+                "+refs/tags/bluink/versions/*:refs/bluink/incoming/tags/*",
+            ],
+            Some(&mut options),
+        )
+        .map_err(|error| safe_git_error(&error, exchange))?;
     let mut result = Fetched {
         head: None,
         tags: BTreeMap::new(),
     };
     let mut has_references = false;
-    for (name, oid) in heads {
+    for head in connection
+        .list()
+        .map_err(|error| safe_git_error(&error, exchange))?
+    {
+        let name = head.name();
+        let oid = head.oid();
         has_references |= name.starts_with("refs/");
         if name == "refs/heads/main" {
             result.head = Some(oid);
         }
         if name.starts_with(VERSIONS) && !name.ends_with("^{}") {
             crate::domain::project::identity::ItemId::try_from(&name[VERSIONS.len()..])?;
-            result.tags.insert(name, oid);
+            result.tags.insert(name.to_owned(), oid);
         }
     }
     if result.head.is_none() && has_references {
@@ -84,147 +123,89 @@ fn advertised(repo: &Repository, remote: &Remote, auth: &Auth) -> Result<Fetched
             "Destination contains history without Bluink's main branch; open the existing project instead",
         ));
     }
+    if let Some(head) = result.head {
+        repo.find_commit(head)?;
+    }
+    for oid in result.tags.values() {
+        repo.find_tag(*oid)?;
+    }
     Ok(result)
 }
 
-pub(crate) fn fetch(repo: &Repository, remote: &Remote, auth: &Auth) -> Result<Fetched> {
-    let advertised = advertised(repo, remote, auth)?;
-    let mut specs = Vec::new();
-    if advertised.head.is_some() {
-        specs.push("+refs/heads/main:refs/bluink/incoming/main".to_owned());
+pub(crate) fn keep_incoming(repo: &Repository, result: &Fetched) -> Result<()> {
+    if let Some(head) = result.head {
+        repo.reference("refs/bluink/incoming/main", head, true, "Bluink fetch")?;
     }
-    for name in advertised.tags.keys() {
-        specs.push(format!(
-            "+{name}:refs/bluink/incoming/tags/{}",
-            &name[VERSIONS.len()..]
-        ));
+    for (name, oid) in &result.tags {
+        repo.reference(
+            &format!("refs/bluink/incoming/tags/{}", &name[VERSIONS.len()..]),
+            *oid,
+            true,
+            "Bluink fetch",
+        )?;
     }
-    if specs.is_empty() {
-        return Ok(advertised);
-    }
-    let mut fetch = git2::FetchOptions::new();
-    fetch
-        .remote_callbacks(callbacks(auth))
-        .download_tags(git2::AutotagOption::None)
-        .follow_redirects(git2::RemoteRedirect::None);
-    let mut connection = repo.remote_anonymous(&remote.url()?)?;
-    super::smart::with_operation(remote, auth, || {
-        connection
-            .fetch(&specs, Some(&mut fetch), Some("Bluink fetch"))
-            .map_err(|error| diagnose(remote, auth, error, false))
-    })?;
-    // Read the actual received refs, since the remote may have moved between
-    // advertisement and pack transfer. Never pretend the earlier OID was fetched.
-    Ok(Fetched {
-        head: advertised
-            .head
-            .map(|_| repo.refname_to_id("refs/bluink/incoming/main"))
-            .transpose()?,
-        tags: advertised
-            .tags
-            .keys()
-            .map(|name| {
-                Ok((
-                    name.clone(),
-                    repo.refname_to_id(&format!(
-                        "refs/bluink/incoming/tags/{}",
-                        &name[VERSIONS.len()..]
-                    ))?,
-                ))
-            })
-            .collect::<Result<_>>()?,
-    })
+    Ok(())
 }
 
 pub(crate) fn push(
     repo: &Repository,
     remote: &Remote,
-    auth: &Auth,
+    exchange: &Exchange,
     head: Oid,
     tags: &BTreeMap<String, Oid>,
 ) -> Result<()> {
+    exchange.check_cancelled()?;
     check_local(remote)?;
-    let before = advertised(repo, remote, auth)?;
+    let mut specs = vec![format!("{head}:refs/heads/main")];
     for (name, id) in tags {
         if !name.starts_with(VERSIONS) {
             return Err(failure("Only Bluink named-version tags can be pushed"));
         }
-        if before.tags.get(name).is_some_and(|previous| previous != id) {
-            return Err(failure(
-                "Named version differs on the destination; neither copy was replaced",
-            )
-            .classified("push_rejected"));
-        }
+        specs.push(format!("{id}:{name}"));
     }
-    let mut specs = vec![format!("{head}:refs/heads/main")];
-    specs.extend(
-        tags.iter()
-            .filter(|(name, _)| !before.tags.contains_key(*name))
-            .map(|(name, id)| format!("{id}:{name}")),
-    );
+    let rejected = Cell::new(false);
     let mut options = git2::PushOptions::new();
+    let mut handlers = callbacks(remote, exchange);
+    handlers.push_update_reference(|_, status| {
+        if status.is_some() {
+            rejected.set(true);
+        }
+        Ok(())
+    });
     options
-        .remote_callbacks(callbacks(auth))
+        .remote_callbacks(handlers)
         .follow_redirects(git2::RemoteRedirect::None);
-    let mut connection = repo.remote_anonymous(&remote.url()?)?;
-    super::smart::with_operation(remote, auth, || {
-        connection
-            .push(&specs, Some(&mut options))
-            .map_err(|error| diagnose(remote, auth, error, true))
-    })
+    connection(repo, remote)?
+        .push(&specs, Some(&mut options))
+        .map_err(|error| safe_git_error(&error, exchange))?;
+    if rejected.get() {
+        return Err(failure(
+            "The destination rejected one or more refs. Check branch and tag permissions.",
+        )
+        .classified("push_ref_rejected"));
+    }
+    Ok(())
 }
 
-fn diagnose(remote: &Remote, auth: &Auth, error: git2::Error, push: bool) -> super::super::Error {
-    let original = safe_git_error(error);
-    if original.state != "destination_unavailable" || auth.check_cancelled().is_err() {
-        return original;
+fn safe_git_error(error: &git2::Error, exchange: &Exchange) -> super::super::Error {
+    if let Err(cancelled) = exchange.check_cancelled() {
+        return cancelled;
     }
-    match remote {
-        Remote::Local(_) => None,
-        Remote::Https(url) => super::http::diagnose_git(url, auth, push),
-        Remote::Ssh(_) => super::ssh::diagnose_git(remote, auth),
-    }
-    .unwrap_or(original)
-}
-
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Error conversion consumes the transport error in map_err without retaining secret-bearing diagnostics."
-)]
-pub(super) fn safe_git_error(error: git2::Error) -> super::super::Error {
-    // Only our own fixed messages and the public host fingerprint are exposed;
-    // provider diagnostics may echo credentials or signed URLs.
     match error.code() {
-        git2::ErrorCode::Certificate if error.class() == git2::ErrorClass::Callback => {
-            use base64::Engine as _;
-            if let Some(hash) = error
-                .message()
-                .strip_prefix("Host verification required: SHA256:")
-                .and_then(|value| {
-                    base64::engine::general_purpose::STANDARD_NO_PAD
-                        .decode(value)
-                        .ok()
-                })
-                && hash.len() == 32
-            {
-                return failure(format!(
-                    "Host verification required: {}",
-                    super::ssh::fingerprint(&hash)
-                ))
-                .classified("verify_server");
-            }
-            failure("Inspect and verify the SSH server fingerprint").classified("verify_server")
-        }
-        git2::ErrorCode::Auth => failure("Needs sign-in: check the account, key or passphrase")
-            .classified("needs_sign_in"),
         git2::ErrorCode::NotFastForward | git2::ErrorCode::Modified => {
-            failure("Push rejected; fetch and retry without force").classified("push_rejected")
+            failure("Push rejected by a changed destination. Fetch and retry.")
+                .classified("push_rejected")
         }
-        git2::ErrorCode::Timeout => {
-            failure("Destination connection timed out").classified("offline")
+        git2::ErrorCode::Auth if exchange.access.is_none() => {
+            failure("Enter an access token for this repository.")
+                .classified("access_token_required")
         }
+        git2::ErrorCode::Auth => failure("The destination rejected the access token.")
+            .classified("authentication_failed"),
+        git2::ErrorCode::Certificate => failure("Could not verify the destination certificate.")
+            .classified("certificate_failed"),
         _ => failure(format!(
-            "Git transport failed ({:?}/{:?}); local changes are preserved",
+            "Git exchange failed ({:?}/{:?}). Local changes are preserved.",
             error.class(),
             error.code()
         ))

@@ -25,17 +25,16 @@ macro_rules! vocabulary {
         }
     };
 }
-vocabulary!(ItemType { Page => "page", Workspace => "workspace", Goal => "goal", Widget => "widget", Query => "query", Setting => "setting", Publication => "publication", Task => "task", Tag => "tag", Label => "label", Property => "property", Snippet => "snippet", Template => "template", Conflict => "conflict" });
+vocabulary!(ItemType { Page => "page", SmartFolder => "smart_folder", Dashboard => "dashboard", Goal => "goal", Setting => "setting", Publication => "publication", Task => "task", Tag => "tag", Label => "label", Property => "property", Snippet => "snippet", Template => "template", Conflict => "conflict" });
 vocabulary!(ItemState { Active => "active", Archived => "archived" });
-vocabulary!(FacetKind { Tag => "tag", Label => "label" });
+vocabulary!(FacetKind { Tag => "tag", Label => "label", Field => "field" });
 vocabulary!(ChoiceColor { Neutral => "neutral", Blue => "blue", Green => "green", Amber => "amber", Purple => "purple", Rose => "rose", Cyan => "cyan" });
 vocabulary!(MetadataFieldValueType { Text => "text", Url => "url", Email => "email", Tel => "tel", Number => "number", Checkbox => "checkbox", Date => "date", DateTime => "dateTime", Timestamp => "timestamp", Select => "select", MultiSelect => "multiSelect", Language => "language", Color => "color", Image => "image", Rating => "rating", Page => "page" });
 vocabulary!(FieldSource { Registered => "registered", Inferred => "inferred", Builtin => "builtin" });
-vocabulary!(ViewPresentationMode { Cards => "cards", Table => "table", Kanban => "kanban", List => "list" });
-vocabulary!(CalendarZoom { Month => "month", Week => "week" });
+vocabulary!(ViewKind { List => "list", Cards => "cards", Table => "table", Board => "board", Calendar => "calendar", Count => "count", Map => "map" });
 vocabulary!(TaskStatus { Open => "open", Completed => "completed" });
 vocabulary!(CalendarGranularity { Day => "day", Month => "month", Year => "year" });
-vocabulary!(GoalScope { AllNotes => "all_notes", View => "view" });
+vocabulary!(GoalScope { AllNotes => "all_notes", Folder => "folder" });
 vocabulary!(CoverGradient { Dawn => "dawn", Sea => "sea", Meadow => "meadow", Dusk => "dusk", Bloom => "bloom", Grove => "grove" });
 
 /// An item's icon: a bundled symbol tinted by the item's colour, an emoji, or
@@ -87,6 +86,16 @@ pub(crate) struct Metadata {
     pub(crate) properties: BTreeMap<String, OpaqueJson>,
 }
 
+/// One step of a task's checklist: part of that task, never a task of its own.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct TaskChecklistItem {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) done: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -94,11 +103,19 @@ pub(crate) enum TaskChange {
     Create {
         text: String,
     },
+    /// Rewrite the task's text, and its note and checklist when given; an
+    /// empty note or checklist removes it.
     Edit {
         #[serde(rename = "taskId")]
         task_id: String,
         revision: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        notes: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        checklist: Option<Vec<TaskChecklistItem>>,
     },
     Complete {
         #[serde(rename = "taskId")]
@@ -111,6 +128,12 @@ pub(crate) enum TaskChange {
         revision: String,
     },
     Delete {
+        #[serde(rename = "taskId")]
+        task_id: String,
+        revision: String,
+    },
+    /// Bring a deleted task back to its page, as Undo does.
+    Restore {
         #[serde(rename = "taskId")]
         task_id: String,
         revision: String,
@@ -173,43 +196,6 @@ pub(crate) struct ChoiceAppearance {
     pub(crate) color: ChoiceColor,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
-pub(crate) struct ViewContent {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) query: Option<crate::domain::project::query::QueryDocument>,
-    /// The workspace's widgets, each with its own settings, in Home's order.
-    /// Those pinned to the top bar are also shortcuts there.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) widgets: Option<Vec<super::workspace::WorkspaceWidget>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) calendar: Option<ViewCalendarPresentation>,
-    /// The note templates the workspace's New menu offers, in order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) templates: Option<WorkspaceTemplates>,
-    #[serde(flatten)]
-    pub(crate) extra: BTreeMap<String, OpaqueJson>,
-}
-/// References are soft: a template archived later stays listed until the
-/// person removes it, and the browser skips it.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub(crate) struct WorkspaceTemplates {
-    pub(crate) offered: Vec<String>,
-    /// The template the main New action uses; none creates a plain note.
-    pub(crate) default: Option<String>,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
-pub(crate) struct ViewCalendarPresentation {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) date_field: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) initial_zoom: Option<CalendarZoom>,
-}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
@@ -224,25 +210,29 @@ pub(crate) struct ViewTableColumn {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
-pub(crate) struct ViewKanbanColumn {
+pub(crate) struct ViewBoardColumn {
     pub(crate) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) hidden: Option<bool>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 pub(crate) struct ViewTablePresentation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) columns: Option<Vec<ViewTableColumn>>,
+    /// The choice property whose values group the rows, each group under a heading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) group_by: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
-pub(crate) struct ViewKanbanPresentation {
+pub(crate) struct ViewBoardPresentation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) group_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) columns: Option<Vec<ViewKanbanColumn>>,
+    pub(crate) columns: Option<Vec<ViewBoardColumn>>,
 }
 
 vocabulary!(WritingGoalKind { WritingChallenge => "writing_challenge" });
@@ -252,8 +242,9 @@ vocabulary!(WritingGoalKind { WritingChallenge => "writing_challenge" });
 pub(crate) struct WritingGoalContent {
     pub(crate) kind: WritingGoalKind,
     pub(crate) scope: GoalScope,
+    /// The smart folder a `folder` goal counts, with its query as captured.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) view_id: Option<String>,
+    pub(crate) folder_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) query: Option<crate::domain::project::query::QueryDocument>,
     pub(crate) start_date: String,

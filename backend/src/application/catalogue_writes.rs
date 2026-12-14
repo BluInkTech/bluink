@@ -7,8 +7,8 @@ use super::{
 };
 use crate::catalogue;
 use crate::domain::project::{
-    facets, properties,
-    types::{ChoiceAppearance, FacetKind, MetadataFieldValueType},
+    facets, properties, tags,
+    types::{ChoiceAppearance, MetadataFieldValueType},
 };
 use crate::store::Store;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -47,7 +47,7 @@ pub(super) fn edit_declaration<T: DeserializeOwned + Serialize>(
         store,
         json!({"id":id,"meta":{"type":kind,"state":"active","title":key},"content":content}),
         revision,
-        &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+        &crate::time::utc_date(jiff::Timestamp::now()).to_string(),
     )?)
 }
 
@@ -100,22 +100,94 @@ pub(crate) fn update_property_options(
     })
 }
 
-pub(crate) fn create_facet(store: &Store, kind: &str, key: &str) -> Result<Value> {
-    facets::validate_facet_key(kind, key).map_err(invalid_request)?;
+pub(crate) fn create_label(store: &Store, key: &str) -> Result<Value> {
+    facets::validate_label_key(key).map_err(invalid_request)?;
     edit_declaration(
         store,
-        kind,
+        "label",
         key,
         None,
         |existing: Option<BTreeMap<String, Value>>| {
             if existing.is_some() {
-                return Err(invalid_request(format!(
-                    "Facet {key}.{kind} already exists."
-                )));
+                return Err(invalid_request(format!("Label {key} already exists.")));
             }
             Ok(BTreeMap::new())
         },
     )
+}
+
+fn today() -> String {
+    crate::time::utc_date(jiff::Timestamp::now()).to_string()
+}
+
+/// A trimmed, valid tag name, as the writer will store it.
+fn tag_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    tags::validate_name(name).map_err(invalid_request)?;
+    Ok(name)
+}
+
+/// Creates a tag with a fresh identity. The writer checks that no active tag
+/// already has the name in any case.
+pub(crate) fn create_tag(store: &Store, name: &str) -> Result<catalogue::Tag> {
+    let name = tag_name(name)?;
+    let item = crate::store::commands::write(
+        store,
+        json!({"meta":{"type":"tag","state":"active","title":name},"content":{"name":name}}),
+        None,
+        &today(),
+    )?;
+    tag_record(&item)
+}
+
+/// The active tag record `id`, or a clear error when there is none.
+fn active_tag(store: &Store, id: &str) -> Result<Value> {
+    crate::domain::project::identity::ItemId::try_from(id).map_err(invalid_request)?;
+    store
+        .read(|tx| crate::store::item::read(tx, id, true))?
+        .filter(|item| item["meta"]["type"] == "tag" && item["meta"]["state"] == "active")
+        .ok_or_else(|| invalid_request("Unknown tag."))
+}
+
+/// Renames a tag in one write to its own record; notes keep its ID.
+pub(crate) fn rename_tag(store: &Store, id: &str, name: &str) -> Result<catalogue::Tag> {
+    let name = tag_name(name)?;
+    let existing = active_tag(store, id)?;
+    let mut content = existing["content"].clone();
+    content["name"] = json!(name);
+    let item = crate::store::commands::write(
+        store,
+        json!({"id":id,"meta":{"title":name},"content":content}),
+        existing["revision"].as_str(),
+        &today(),
+    )?;
+    tag_record(&item)
+}
+
+/// Archives a tag; the writer refuses while any active item still has it.
+pub(crate) fn remove_tag(store: &Store, id: &str) -> Result<()> {
+    let existing = active_tag(store, id)?;
+    crate::store::commands::metadata(
+        store,
+        id,
+        existing["revision"].as_str(),
+        serde_json::Map::from_iter([("state".into(), json!("archived"))]),
+        false,
+    )?;
+    Ok(())
+}
+
+fn tag_record(item: &Value) -> Result<catalogue::Tag> {
+    Ok(catalogue::Tag {
+        id: item["id"]
+            .as_str()
+            .ok_or_else(|| internal_message("Tag has no ID."))?
+            .to_owned(),
+        name: item["content"]["name"]
+            .as_str()
+            .ok_or_else(|| internal_message("Tag has no name."))?
+            .to_owned(),
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -164,8 +236,40 @@ pub(crate) struct RemovePropertyRequest {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct FacetRequest {
-    kind: FacetKind,
+    /// The label's key.
     key: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub(crate) struct CreateTagRequest {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub(crate) struct RenameTagRequest {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub(crate) struct RemoveTagRequest {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub(crate) struct RelabelRequest {
+    /// The label taken off every paragraph that carries it, and archived.
+    from: String,
+    /// The label those paragraphs get in its place; none removes it.
+    into: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -222,14 +326,9 @@ impl Application {
 
     pub(crate) fn create_facet(&self, request: FacetRequest) -> Result<catalogue::FacetEntry> {
         let _operation = self.begin_operation()?;
-        create_facet(
-            self.database()?.as_ref(),
-            request.kind.as_str(),
-            &request.key,
-        )?;
+        create_label(self.database()?.as_ref(), &request.key)?;
         Ok(catalogue::FacetEntry {
             key: request.key,
-            kind: request.kind,
             usage_count: 0,
             inferred: false,
         })
@@ -238,13 +337,44 @@ impl Application {
         clippy::needless_pass_by_value,
         reason = "The service consumes its decoded request or owned work at the application boundary."
     )]
-    pub(crate) fn remove_facet(&self, request: FacetRequest) -> Result<Removed> {
+    pub(crate) fn relabel_paragraphs(
+        &self,
+        request: RelabelRequest,
+    ) -> Result<crate::store::labels::Relabelled> {
         let _operation = self.begin_operation()?;
-        crate::store::commands::archive_named(
+        crate::store::labels::relabel(
             self.database()?.as_ref(),
-            request.kind.as_str(),
-            &request.key,
-        )?;
+            &request.from,
+            request.into.as_deref(),
+        )
+        .map_err(Into::into)
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The service consumes its decoded request or owned work at the application boundary."
+    )]
+    pub(crate) fn create_tag(&self, request: CreateTagRequest) -> Result<catalogue::Tag> {
+        let _operation = self.begin_operation()?;
+        create_tag(self.database()?.as_ref(), &request.name)
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The service consumes its decoded request or owned work at the application boundary."
+    )]
+    pub(crate) fn rename_tag(&self, request: RenameTagRequest) -> Result<catalogue::Tag> {
+        let _operation = self.begin_operation()?;
+        rename_tag(self.database()?.as_ref(), &request.id, &request.name)
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "The service consumes its decoded request or owned work at the application boundary."
+    )]
+    pub(crate) fn remove_tag(&self, request: RemoveTagRequest) -> Result<Removed> {
+        let _operation = self.begin_operation()?;
+        remove_tag(self.database()?.as_ref(), &request.id)?;
         Ok(Removed { removed: true })
     }
 }

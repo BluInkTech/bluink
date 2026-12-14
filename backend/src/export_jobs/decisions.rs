@@ -34,17 +34,26 @@ fn collect(
     included: &BTreeSet<String>,
 ) -> Result<Option<Vec<DecisionWarning>>> {
     let store = crate::store::Store::shared(root)?;
-    let warnings=store.read(|tx| {
-        let ids=tx.prepare("SELECT e.uuid FROM decision_projection d JOIN entity e ON e.id=d.item_id WHERE d.resolved=0 ORDER BY e.uuid")?.query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut warnings: BTreeMap<String,Vec<String>>=BTreeMap::new();
+    let warnings = store.read(|tx| {
+        let ids = crate::store::reads::decisions::open_ids(tx, None)?;
+        let mut warnings: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for id in ids {
-            let item=crate::store::item::read(tx,&id,true)?.ok_or(crate::store::Error::NotFound)?;
-            let record=decisions::read(&item).map_err(crate::store::Error::Invalid)?;
-            for page in affected(&record.proposal,publication,included).map_err(crate::store::Error::Invalid)? {
+            let item =
+                crate::store::item::read(tx, &id, true)?.ok_or(crate::store::Error::NotFound)?;
+            let record = decisions::read(&item).map_err(crate::store::Error::Invalid)?;
+            for page in affected(&record.proposal, publication, included)
+                .map_err(crate::store::Error::Invalid)?
+            {
                 warnings.entry(page).or_default().push(id.clone());
             }
         }
-        Ok(warnings.into_iter().map(|(page_id,decision_ids)|DecisionWarning {page_id,decision_ids}).collect())
+        Ok(warnings
+            .into_iter()
+            .map(|(page_id, decision_ids)| DecisionWarning {
+                page_id,
+                decision_ids,
+            })
+            .collect())
     })?;
     Ok(Some(warnings))
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
 
-//! Keep the exact source revisions and immutable attachments of a prepared render.
+//! Keep the immutable attachments of a prepared render while it is generated.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -56,13 +56,14 @@ impl Guard {
                 "INSERT INTO render_lease(id,expires_ms) VALUES(?1,?2)",
                 params![id, deadline()],
             )?;
-            let pinned = tx.execute(
-                "INSERT INTO revision_pin(owner_kind,owner_id,item_id,revision_uuid)
-                 SELECT 'render',?1,i.id,i.revision FROM json_each(?2) r
-                 JOIN item i ON i.uuid=r.key AND i.revision=r.value",
-                params![id, revisions],
+            // Generation re-reads each source and refuses one that changed,
+            // so the plan needs only its revisions to be current now.
+            let current: i64 = tx.query_row(
+                "SELECT count(*) FROM json_each(?1) r JOIN item i ON i.uuid=r.key AND i.revision=r.value",
+                [&revisions],
+                |row| row.get(0),
             )?;
-            if pinned != count {
+            if usize::try_from(current).ok() != Some(count) {
                 return Err(Error::RevisionConflict);
             }
             // Validate path identity as well as the digest. Several portable
@@ -82,12 +83,12 @@ impl Guard {
             }
             tx.execute(
                 "INSERT INTO object_pin(owner_kind,owner_id,object_kind,object_id)
-                 SELECT DISTINCT 'render',?1,'lfs',value FROM json_each(?2)",
+                 SELECT DISTINCT 'render',?1,'asset',value FROM json_each(?2)",
                 params![id, mappings],
             )?;
             tx.execute(
                 "INSERT OR IGNORE INTO object_pin(owner_kind,owner_id,object_kind,object_id)
-                 SELECT 'render',?1,'lfs',oid FROM asset_path WHERE path GLOB ?2",
+                 SELECT 'render',?1,'asset',oid FROM asset_path WHERE path GLOB ?2",
                 params![id, format!("themes/{theme}/*")],
             )?;
             Ok(())
@@ -122,9 +123,7 @@ impl Drop for Guard {
 }
 
 fn deadline() -> i64 {
-    chrono::Utc::now()
-        .timestamp_millis()
-        .saturating_add(DRAFT_WINDOW_MS)
+    crate::time::epoch_millis(jiff::Timestamp::now()).saturating_add(DRAFT_WINDOW_MS)
 }
 
 /// Each process renews its own live jobs. Failed processes stop renewing. A

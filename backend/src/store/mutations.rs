@@ -12,7 +12,9 @@ use serde_json::Value;
 use crate::domain::project::{candidate::NamedKind, identity::ItemId, types::ItemType};
 use crate::store::changes::{ChangeDomain, ChangeOperation};
 
-use super::{Error, Result, activity, changes, fields, fts, git, item, projections, relations};
+use super::{
+    Error, Result, activity, assets, changes, fields, fts, git, item, projections, relations,
+};
 
 pub(crate) struct PreparedChange {
     value: Value,
@@ -20,6 +22,7 @@ pub(crate) struct PreparedChange {
     projection: projections::Prepared,
     fts: fts::Prepared,
     expected: Option<String>,
+    attachments: BTreeSet<String>,
 }
 
 impl PreparedChange {
@@ -27,12 +30,18 @@ impl PreparedChange {
         let item = item::PreparedItem::new(&value)?;
         let projection = projections::Prepared::new(&value)?;
         let fts = fts::Prepared::new(&projection.document);
+        let attachments = assets::authored_paths(
+            &projection.document.id,
+            &value,
+            &projection.document.image_sources,
+        );
         Ok(Self {
             value,
             item,
             projection,
             fts,
             expected,
+            attachments,
         })
     }
 }
@@ -89,6 +98,11 @@ pub(crate) fn apply_with_domains(
     if !seen.is_empty() {
         domains.insert(ChangeDomain::Items);
     }
+    let folders = if activity_day.is_some() {
+        folder_transitions(transaction, updates)?
+    } else {
+        Vec::new()
+    };
     let mut pending = Vec::new();
     install_updates(
         transaction,
@@ -106,16 +120,18 @@ pub(crate) fn apply_with_domains(
         .map(|change| change.projection.document.id.as_str())
         .collect();
     let cascaded = archive_tasks(transaction, &archived)?;
-    for (id, revision) in &cascaded {
-        pending.push(changes::Change {
-            id,
-            item_type: ItemType::Task,
-            operation: ChangeOperation::Upsert,
-            revision: Some(revision),
-        });
+    upserts(&mut pending, &cascaded, ItemType::Task);
+    let mut dashboards = Vec::new();
+    for (folder, state) in &folders {
+        dashboards.extend(cascade_dashboards(transaction, folder, state)?);
     }
+    upserts(&mut pending, &dashboards, ItemType::Dashboard);
+    let mut untagged = Vec::new();
     for deletion in deletes {
-        let kind = remove(transaction, deletion)?;
+        let (kind, tagged) = remove(transaction, deletion)?;
+        if tagged {
+            untagged.push(deletion.id.as_str());
+        }
         domains_for(kind, &mut domains);
         pending.push(changes::Change {
             id: &deletion.id,
@@ -128,11 +144,6 @@ pub(crate) fn apply_with_domains(
         super::theme_packages::require_reference(transaction, &change.value)?;
         relations::validate(transaction, &change.value, &change.projection.document)?;
         check_removed_declaration(transaction, &change.value)?;
-        protect_default_workspace(
-            transaction,
-            &change.projection.document.id,
-            change.value["meta"]["state"] == "active",
-        )?;
     }
     // Deletion guards also run after the group, so deleting an owner and its
     // dependency together is allowed without exposing an intermediate state.
@@ -140,6 +151,15 @@ pub(crate) fn apply_with_domains(
         check_deleted_target(transaction, &deletion.id)?;
     }
     let generation = changes::publish(transaction, &domains, &pending)?;
+    if activity_day.is_some() {
+        for change in updates {
+            assets::attach(transaction, &change.attachments, generation)?;
+        }
+    }
+    // A deleted note's tag edges went with it, and so leave its edge file.
+    for id in untagged {
+        super::edges::mark_dirty(transaction, id, generation)?;
+    }
     for change in pending {
         if let Some(revision) = change.revision {
             git::mark_item_dirty(transaction, change.id, revision, generation)?;
@@ -157,21 +177,65 @@ pub(crate) fn apply_with_domains(
     Ok(generation)
 }
 
-/// Retain the exact revision, then remove the item and its own derived rows.
-fn remove(transaction: &Transaction<'_>, deletion: &Delete) -> Result<ItemType> {
+/// The smart folders in `updates` whose state changes. A local write that
+/// archives or restores a folder does the same to its dashboards; merged
+/// and imported records arrive with their dashboards.
+fn folder_transitions<'a>(
+    transaction: &Transaction<'_>,
+    updates: &'a [PreparedChange],
+) -> Result<Vec<(&'a str, &'a str)>> {
+    let mut folders = Vec::new();
+    for change in updates {
+        let document = &change.projection.document;
+        if document.item_type == "smart_folder"
+            && let Some(header) = item::read_header(transaction, &document.id)?
+            && header.value["meta"]["state"] != document.state.as_str()
+        {
+            folders.push((document.id.as_str(), document.state.as_str()));
+        }
+    }
+    Ok(folders)
+}
+
+/// Each changed record, with its new revision, as an upsert of `item_type`.
+fn upserts<'a>(
+    pending: &mut Vec<changes::Change<'a>>,
+    changed: &'a [(String, String)],
+    item_type: ItemType,
+) {
+    for (id, revision) in changed {
+        pending.push(changes::Change {
+            id,
+            item_type,
+            operation: ChangeOperation::Upsert,
+            revision: Some(revision),
+        });
+    }
+}
+
+/// Remove the item, its own derived rows and its outgoing edges; its body goes
+/// with it. Git keeps its history. Returns its type and whether it had tags.
+fn remove(transaction: &Transaction<'_>, deletion: &Delete) -> Result<(ItemType, bool)> {
     let previous = item::read_header(transaction, &deletion.id)?.ok_or(Error::NotFound)?;
     item::check_revision(
         Some(&previous),
         item::ExpectedRevision::Exact(&deletion.expected),
     )?;
-    let memberships = item::memberships(transaction, previous.id)?;
-    item::preserve(transaction, &previous, &memberships)?;
     let kind: ItemType = serde_json::from_value(previous.value["meta"]["type"].clone())?;
+    if kind == ItemType::SmartFolder
+        && super::body::read(transaction, previous.id)?
+            .get("builtin")
+            .is_some()
+    {
+        return Err(Error::Invalid("All notes cannot be removed.".to_owned()));
+    }
     fts::remove(transaction, previous.id)?;
     fields::undeclare(transaction, previous.id)?;
+    let tagged = super::edges::has_tags(transaction, previous.id)?;
     transaction.execute("DELETE FROM relation WHERE source_id=?1", [previous.id])?;
+    assets::discard_for_owner(transaction, &deletion.id)?;
     transaction.execute("DELETE FROM item WHERE id=?1", [previous.id])?;
-    Ok(kind)
+    Ok((kind, tagged))
 }
 
 fn install_updates<'a>(
@@ -185,20 +249,15 @@ fn install_updates<'a>(
     let mut ids = Vec::with_capacity(updates.len());
     for change in updates {
         let document = &change.projection.document;
-        // One header and membership read serves these checks and the install.
-        let header = item::read_header(transaction, &document.id)?;
-        let memberships = header
-            .as_ref()
-            .map(|header| item::memberships(transaction, header.id))
-            .transpose()?;
-        let existing = header.as_ref().zip(memberships.as_ref());
+        // One header read serves these checks and the install.
+        let existing = item::read_header(transaction, &document.id)?;
         let old = existing
-            .map(|(header, memberships)| {
+            .as_ref()
+            .map(|header| {
                 item::assemble(
                     transaction,
                     header.value.clone(),
-                    header.body,
-                    memberships,
+                    header.id,
                     matches!(document.item_type.as_str(), "task" | "goal" | "property"),
                 )
             })
@@ -221,7 +280,11 @@ fn install_updates<'a>(
             .expected
             .as_deref()
             .map_or(item::ExpectedRevision::New, item::ExpectedRevision::Exact);
-        ids.push(change.item.install_over(transaction, expected, existing)?);
+        ids.push(
+            change
+                .item
+                .install_over(transaction, expected, existing.as_ref())?,
+        );
         previous.push(old);
     }
     // Declarations in this group become authoritative before dependent values.
@@ -250,6 +313,11 @@ fn install_updates<'a>(
         )?;
         change.projection.install(transaction, id)?;
         change.fts.install(transaction, id)?;
+        // Local writes keep tag names unique; merged and imported records are
+        // accepted as they are.
+        if activity_day.is_some() {
+            super::commands::validate_tag_name(transaction, previous.as_ref(), &change.value)?;
+        }
         let kind: ItemType = serde_json::from_value(change.value["meta"]["type"].clone())?;
         domains_for(kind, domains);
         if let Some(day) = activity_day {
@@ -281,7 +349,21 @@ fn domains_for(kind: ItemType, domains: &mut BTreeSet<ChangeDomain>) {
     }
 }
 
-fn check_removed_declaration(transaction: &Transaction<'_>, value: &Value) -> Result<()> {
+fn tag_in_use(name: &str) -> Error {
+    Error::Invalid(format!("Tag {name} is still used by other items."))
+}
+
+pub(super) fn check_removed_declaration(
+    transaction: &Transaction<'_>,
+    value: &Value,
+) -> Result<()> {
+    if value["meta"]["state"] != "active"
+        && value["meta"]["type"] == "tag"
+        && let Some(id) = value["id"].as_str()
+        && relations::tag_used(transaction, id)?
+    {
+        return Err(tag_in_use(value["meta"]["title"].as_str().unwrap_or(id)));
+    }
     if value["meta"]["state"] != "active"
         && let Some(kind) = value["meta"]["type"].as_str().and_then(NamedKind::parse)
         && let Some(key) = value["content"]["key"].as_str()
@@ -296,7 +378,9 @@ fn check_removed_declaration(transaction: &Transaction<'_>, value: &Value) -> Re
 }
 
 fn check_deleted_target(transaction: &Transaction<'_>, uuid: &str) -> Result<()> {
-    protect_default_workspace(transaction, uuid, false)?;
+    if relations::tag_used(transaction, uuid)? {
+        return Err(tag_in_use(uuid));
+    }
     let named: Option<(String, String)> = transaction
         .query_row(
             "SELECT named_kind,named_key FROM entity WHERE uuid=?1 AND named_kind IS NOT NULL",
@@ -315,7 +399,7 @@ fn check_deleted_target(transaction: &Transaction<'_>, uuid: &str) -> Result<()>
     }
     let protecting:bool=transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM entity e JOIN relation r ON r.target_id=e.id JOIN item i ON i.id=r.source_id
-         WHERE e.uuid=?1 AND r.kind IN ('task_owner','pin','publication_member'))",[uuid],|row|row.get(0),
+         WHERE e.uuid=?1 AND r.kind IN ('task_owner','dashboard_folder','publication_member'))",[uuid],|row|row.get(0),
     )?;
     if protecting {
         return Err(Error::Invalid(
@@ -347,9 +431,7 @@ fn archive_tasks(transaction: &Transaction<'_>, owners: &[&str]) -> Result<Vec<(
                 Value::String("archived".to_owned()),
             )]);
             let previous = item::read_header(transaction, &id)?.ok_or(Error::NotFound)?;
-            let memberships = item::memberships(transaction, previous.id)?;
-            let header =
-                item::edit_metadata_from(transaction, &previous, &memberships, &revision, &patch)?;
+            let header = item::edit_metadata_from(transaction, &previous, &revision, &patch)?;
             let revision = header.value["revision"]
                 .as_str()
                 .ok_or_else(|| Error::Invalid("Task has no revision.".to_owned()))?
@@ -360,6 +442,88 @@ fn archive_tasks(transaction: &Transaction<'_>, owners: &[&str]) -> Result<Vec<(
     Ok(changed)
 }
 
+/// Archive a smart folder's active dashboards with it (`state` archived), or
+/// restore its archived dashboards with it (`state` active). Returns each
+/// changed dashboard with its new revision.
+fn cascade_dashboards(
+    transaction: &Transaction<'_>,
+    folder: &str,
+    state: &str,
+) -> Result<Vec<(String, String)>> {
+    let from = if state == "active" {
+        "archived"
+    } else {
+        "active"
+    };
+    let dashboards: Vec<(String, String)> = transaction
+        .prepare_cached(
+            "SELECT d.uuid,d.revision FROM relation r JOIN entity f ON f.id=r.target_id
+             JOIN item d ON d.id=r.source_id
+             WHERE f.uuid=?1 AND r.kind='dashboard_folder' AND d.state=?2 ORDER BY d.uuid",
+        )?
+        .query_map([folder, from], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let patch = serde_json::Map::from_iter([("state".to_owned(), Value::String(state.to_owned()))]);
+    let mut changed = Vec::new();
+    for (id, revision) in dashboards {
+        let previous = item::read_header(transaction, &id)?.ok_or(Error::NotFound)?;
+        let header = item::edit_metadata_from(transaction, &previous, &revision, &patch)?;
+        let revision = header.value["revision"]
+            .as_str()
+            .ok_or_else(|| Error::Invalid("Dashboard has no revision.".to_owned()))?
+            .to_owned();
+        changed.push((id, revision));
+    }
+    Ok(changed)
+}
+
+/// A metadata edit that restores a dashboard needs its folder active; one
+/// that archives or restores a smart folder does the same to its dashboards,
+/// which it returns with their new revisions.
+fn folder_state_change(
+    transaction: &Transaction<'_>,
+    kind: ItemType,
+    previous: &item::Header,
+    header: &item::Header,
+) -> Result<Vec<(String, String)>> {
+    let state = header.value["meta"]["state"].as_str().unwrap_or_default();
+    if previous.value["meta"]["state"].as_str() == Some(state) {
+        return Ok(Vec::new());
+    }
+    match kind {
+        ItemType::Dashboard if state == "active" => {
+            check_dashboard_folder(transaction, header.id)?;
+            Ok(Vec::new())
+        }
+        ItemType::SmartFolder => {
+            let uuid = header.value["id"]
+                .as_str()
+                .ok_or_else(|| Error::corrupt("Smart folder has no ID."))?;
+            cascade_dashboards(transaction, uuid, state)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// An active dashboard needs its smart folder active.
+fn check_dashboard_folder(transaction: &Transaction<'_>, dashboard: i64) -> Result<()> {
+    let folder = super::body::read(transaction, dashboard)?["folderId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Error::corrupt("Dashboard has no folder."))?;
+    let active: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item WHERE uuid=?1 AND type='smart_folder' AND state='active')",
+        [folder],
+        |row| row.get(0),
+    )?;
+    if !active {
+        return Err(Error::Invalid(
+            "Restore the dashboard's smart folder first.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn metadata(
     transaction: &Transaction<'_>,
@@ -368,23 +532,21 @@ pub(crate) fn metadata(
     patch: &serde_json::Map<String, Value>,
 ) -> Result<item::Header> {
     let previous = item::read_header(transaction, uuid)?.ok_or(Error::NotFound)?;
-    let memberships = item::memberships(transaction, previous.id)?;
-    metadata_from(transaction, uuid, &previous, &memberships, expected, patch)
+    metadata_from(transaction, uuid, &previous, expected, patch)
 }
 
 /// Header-only writes retain body, passages and body FTS postings. Title has its
 /// own occurrence in the shared FTS table and can therefore change independently.
-/// `previous` and `memberships` are the current rows the caller read in this
-/// transaction; the edit changes neither the body nor the memberships.
+/// `previous` is the current row the caller read in this transaction; the
+/// edit never changes the body.
 pub(crate) fn metadata_from(
     transaction: &Transaction<'_>,
     uuid: &str,
     previous: &item::Header,
-    memberships: &Value,
     expected: &str,
     patch: &serde_json::Map<String, Value>,
 ) -> Result<item::Header> {
-    let header = item::edit_metadata_from(transaction, previous, memberships, expected, patch)?;
+    let header = item::edit_metadata_from(transaction, previous, expected, patch)?;
     let meta = header.value["meta"]
         .as_object()
         .ok_or_else(|| Error::Invalid("Item metadata must be an object.".to_owned()))?;
@@ -402,7 +564,7 @@ pub(crate) fn metadata_from(
         )?;
     }
     let kind: ItemType = serde_json::from_value(header.value["meta"]["type"].clone())?;
-    protect_default_workspace(transaction, uuid, header.value["meta"]["state"] == "active")?;
+    let dashboards = folder_state_change(transaction, kind, previous, &header)?;
     if let Some(named) = NamedKind::parse(kind.as_str())
         && header.value["meta"]["state"] != "active"
     {
@@ -421,7 +583,7 @@ pub(crate) fn metadata_from(
             fields::undeclare(transaction, header.id)?;
         }
     } else if kind == ItemType::Property && previous.value["meta"]["state"] != "active" {
-        let declaration = super::body::read(transaction, header.body)?;
+        let declaration = super::body::read(transaction, header.id)?;
         fields::declare(transaction, header.id, &declaration)?;
     }
     let mut domains = BTreeSet::from([ChangeDomain::Items]);
@@ -465,29 +627,17 @@ pub(crate) fn metadata_from(
         operation: ChangeOperation::Upsert,
         revision: Some(revision),
     }];
-    for (id, revision) in &cascaded {
-        pending.push(changes::Change {
-            id,
-            item_type: ItemType::Task,
-            operation: ChangeOperation::Upsert,
-            revision: Some(revision),
-        });
-    }
+    upserts(&mut pending, &cascaded, ItemType::Task);
+    upserts(&mut pending, &dashboards, ItemType::Dashboard);
     let generation = changes::publish(transaction, &domains, &pending)?;
+    assets::attach(
+        transaction,
+        &assets::authored_paths(uuid, &header.value, &[]),
+        generation,
+    )?;
     git::mark_item_dirty(transaction, uuid, revision, generation)?;
-    for (id, revision) in &cascaded {
+    for (id, revision) in cascaded.iter().chain(&dashboards) {
         git::mark_item_dirty(transaction, id, revision, generation)?;
     }
     Ok(header)
-}
-
-fn protect_default_workspace(
-    transaction: &Transaction<'_>,
-    uuid: &str,
-    active: bool,
-) -> Result<()> {
-    if !active && transaction.query_row::<bool,_,_>(
-        "SELECT EXISTS(SELECT 1 FROM project_record WHERE path='bluink.json' AND json_extract(canonical_json,'$.defaultWorkspaceId')=?1)",[uuid],|row|row.get(0),
-    )? {return Err(Error::Invalid("Choose another default workspace before removing this one.".to_owned()));}
-    Ok(())
 }

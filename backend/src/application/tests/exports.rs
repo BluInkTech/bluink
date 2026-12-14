@@ -690,7 +690,7 @@ fn linked_pages_preserve_text_only_policy_and_fail_on_unresolved_content() {
 }
 
 #[test]
-fn page_render_pins_retained_source_until_cancel_and_recovers_abandoned_leases() {
+fn page_render_holds_its_lease_until_cancel_and_recovers_abandoned_leases() {
     let project = TestProject::new("export-snapshot-pins");
     let app = fixture(&project);
     let id = create(&app, "note", "html", false, "classic");
@@ -701,9 +701,8 @@ fn page_render_pins_retained_source_until_cancel_and_recovers_abandoned_leases()
         store
             .read(|tx| {
                 Ok(tx.query_row::<i64, _, _>(
-                    "SELECT count(*) FROM revision_pin p JOIN entity e ON e.id=p.item_id
-         WHERE p.owner_kind='render' AND p.owner_id=?1 AND e.uuid=?2 AND p.revision_uuid=?3",
-                    rusqlite::params![id, PAGE, version.as_str().unwrap()],
+                    "SELECT count(*) FROM render_lease WHERE id=?1",
+                    [&id],
                     |row| row.get(0),
                 )?)
             })
@@ -791,4 +790,79 @@ fn unrelated_save_during_render_planning_preserves_the_plan() {
         0
     );
     app.stop_sync().unwrap();
+}
+
+#[test]
+fn a_publication_draft_is_checked_as_it_stands_and_never_generated() {
+    let project = TestProject::new("export-publication-draft");
+    let app = fixture(&project);
+    let content = |outline: Value| {
+        json!({"kind": "publication", "selectedOutput": "pdf", "rootPageId": PAGE,
+            "outline": outline, "selectionRules": [], "themeId": "classic",
+            "targets": {"pdf": {"profile": "default", "outsideLinks": "error"},
+                "html": {"outsideLinks": "error"}, "docx": {"outsideLinks": "error"},
+                "epub": {"outsideLinks": "error"}, "site": {"layout": "documentation", "outsideLinks": "error"}}})
+    };
+    let chapter = json!([{"kind": "page", "pageId": TARGET, "children": []}]);
+    let publication = crate::application::item_writes::write_item_input(
+        &app.root,
+        json!({"meta": {"type": "publication", "title": "Guide"}, "content": content(chapter)}),
+        None,
+        &app.activity_date().unwrap(),
+    )
+    .unwrap()["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let check = |draft: Option<Value>| {
+        let mut source = json!({"kind": "publication", "id": publication});
+        if let Some(draft) = draft {
+            source["draft"] = draft;
+        }
+        let job = run(
+            &app,
+            "create_export",
+            json!({"source": source, "format": "pdf", "start": false}),
+        )["jobId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (job.clone(), settled(&app, &job))
+    };
+    // Saved, the Chapter the root page links to is included.
+    let (saved, status) = check(None);
+    assert_eq!(status["state"], "prepared", "{status}");
+    // Unsaved without it, the check is of what the writer sees: a link out.
+    let (_, status) = check(Some(content(json!([]))));
+    assert_eq!(status["state"], "failed", "{status}");
+    assert!(
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("“Home” links to “Chapter”, which this export leaves out"),
+        "{status}"
+    );
+    // A checked draft isn't what is saved, so it can't be generated.
+    let (draft, status) = check(Some(content(json!([
+        {"kind": "page", "pageId": TARGET, "children": [], "slug": "chapter"}
+    ]))));
+    assert_eq!(status["state"], "prepared", "{status}");
+    let request = operations::Request::decode(
+        "start_export",
+        json!({"jobId": draft}).to_string().as_bytes(),
+    )
+    .unwrap();
+    let error = app.execute(request).unwrap_err().to_string();
+    assert!(error.contains("Save the publication"), "{error}");
+    let request = operations::Request::decode(
+        "create_export",
+        json!({"source": {"kind": "publication", "id": publication, "draft": content(json!([]))},
+            "format": "pdf", "start": true})
+        .to_string()
+        .as_bytes(),
+    );
+    assert!(request.is_err());
+    run(&app, "start_export", json!({"jobId": saved}));
+    app.stop_sync().unwrap();
+    project.close().unwrap();
 }

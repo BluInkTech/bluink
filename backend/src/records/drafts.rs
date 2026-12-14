@@ -17,6 +17,12 @@ pub(crate) struct MergeDraftRequest {
     pub(crate) submission_id: String,
     pub(crate) device: String,
     pub(crate) draft: Box<EditorDraft>,
+    /// What the editor holds at `base_revision`. A save against an older
+    /// revision is merged from this base, once it matches that revision's
+    /// recorded digests; SQLite keeps no old versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) base: Option<Box<DraftItem>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -28,12 +34,6 @@ pub(crate) enum EditorDraft {
     },
     DocumentPatch {
         meta: Box<Metadata>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        tags: Option<Vec<String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        pins: Option<Vec<String>>,
         /// Complete resulting content fields other than `document`.
         content: BTreeMap<String, OpaqueJson>,
         document: DocumentPatch,
@@ -46,12 +46,6 @@ pub(crate) enum EditorDraft {
 pub(crate) struct DraftItem {
     pub(crate) meta: Metadata,
     pub(crate) content: BTreeMap<String, OpaqueJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub(crate) tags: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub(crate) pins: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -73,8 +67,6 @@ impl EditorDraft {
             Self::Replace { item } => serde_json::to_value(item).map_err(|error| error.to_string()),
             Self::DocumentPatch {
                 meta,
-                tags,
-                pins,
                 content,
                 document,
             } => {
@@ -125,14 +117,7 @@ impl EditorDraft {
                 let mut next_content =
                     serde_json::to_value(content).map_err(|error| error.to_string())?;
                 next_content["document"] = next_root;
-                let mut item = json!({"meta":meta, "content":next_content});
-                if let Some(tags) = tags {
-                    item["tags"] = json!(tags);
-                }
-                if let Some(pins) = pins {
-                    item["pins"] = json!(pins);
-                }
-                Ok(item)
+                Ok(json!({"meta":meta, "content":next_content}))
             }
         }
     }

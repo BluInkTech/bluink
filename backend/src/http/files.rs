@@ -194,7 +194,7 @@ pub(super) async fn serve(
             };
             let Some(object) = application
                 .database()?
-                .read(|tx| crate::store::assets::mapping(tx, &relative))?
+                .read(|tx| crate::store::assets::preview(tx, &relative))?
             else {
                 return Ok(None);
             };

@@ -97,6 +97,45 @@ struct AssetScan {
 
 /// Hashes a page's images ahead of its scan, so a reader thread can do this
 /// I/O. An image that cannot be read is left for the scan to report.
+/// The page a link is on, by title where the export holds it.
+fn link_source(pages: &[PlannedPage], link: &PendingLink) -> String {
+    pages
+        .iter()
+        .find(|page| page.id == link.page_id)
+        .map_or_else(
+            || source_context(&link.page_id, link.block_id.as_deref()),
+            |page| quoted_title(&page.title),
+        )
+}
+
+fn outside_link_error(root: &Path, context: &str, id: &str) -> String {
+    format!(
+        "{context} links to {}, which this export leaves out. {OUTSIDE_LINK_HINT}",
+        outside_page_title(root, id)
+    )
+}
+
+/// What to do about a link to a page an export leaves out.
+pub(crate) const OUTSIDE_LINK_HINT: &str =
+    "Choose Keep link text for pages left out, or include that page.";
+
+pub(crate) fn quoted_title(title: &str) -> String {
+    if title.is_empty() {
+        "An untitled page".to_owned()
+    } else {
+        format!("“{title}”")
+    }
+}
+
+/// A linked page's title for a writer, or a plain description when it can't be read.
+pub(crate) fn outside_page_title(root: &Path, id: &str) -> String {
+    read_project_item(root, id)
+        .ok()
+        .flatten()
+        .and_then(|item| item["meta"]["title"].as_str().map(quoted_title))
+        .unwrap_or_else(|| "a page that is missing".to_owned())
+}
+
 pub(crate) fn prepare_page_assets(root: &Path, item: &Value) -> Vec<PlannedAsset> {
     fn sources<'a>(node: &'a Value, output: &mut Vec<&'a str>) {
         if node["type"] == "image"
@@ -222,18 +261,14 @@ impl PagePreflight {
             }
         }
         for link in pending_links {
-            let context = source_context(&link.page_id, link.block_id.as_deref());
+            let context = link_source(pages, &link);
             let target_id = internal_page_id(&link.href);
             let (resolution, target_id, destination) = if let Some(id) = target_id {
                 if page_ids.contains(id.as_str()) {
                     (LinkResolution::Included, Some(id), None)
                 } else {
                     match policy {
-                        OutsideLinks::Error => {
-                            return Err(format!(
-                                "{context}: linked page {id} is outside this Publication."
-                            ));
-                        }
+                        OutsideLinks::Error => return Err(outside_link_error(root, &context, &id)),
                         // The destination is omitted from the output, so it is not
                         // an export dependency and may be missing from the project.
                         OutsideLinks::TextOnly => (LinkResolution::TextOnly, Some(id), None),
@@ -366,7 +401,7 @@ pub(crate) fn assert_preflight_fresh(
             let current = read_asset(root, &asset.src)?;
             if current.sha256 != asset.sha256 || current.bytes != asset.bytes {
                 return Err(format!(
-                    "Asset {} changed after Publication planning.",
+                    "Asset {} changed after publication planning.",
                     asset.src
                 ));
             }
@@ -380,7 +415,7 @@ pub(crate) fn assert_preflight_fresh(
                 || record["paragraph"] != snippet.paragraph
         }) {
             return Err(format!(
-                "Snippet {} changed or disappeared after Publication planning.",
+                "Snippet {} changed or disappeared after publication planning.",
                 snippet.id
             ));
         }

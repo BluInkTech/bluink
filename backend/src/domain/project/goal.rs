@@ -4,13 +4,18 @@
 use crate::domain::project::identity::ItemId;
 use serde_json::{Value, json};
 
-pub(crate) fn prepare_writing_goal(request: &Value, view: Option<&Value>) -> Result<Value, String> {
+/// A writing goal for all notes, or for one smart folder's notes, whose
+/// rules the goal captures as they are when it is set.
+pub(crate) fn prepare_writing_goal(
+    request: &Value,
+    folder: Option<&Value>,
+) -> Result<Value, String> {
     let scope = request["scope"]
         .as_str()
-        .ok_or_else(|| expected("Choose All Notes or a saved view for this writing goal."))?;
-    if scope != "all_notes" && scope != "view" {
+        .ok_or_else(|| expected("Choose All notes or a smart folder for this writing goal."))?;
+    if scope != "all_notes" && scope != "folder" {
         return Err(expected(
-            "Choose All Notes or a saved view for this writing goal.",
+            "Choose All notes or a smart folder for this writing goal.",
         ));
     }
     let mut content = json!({
@@ -23,22 +28,21 @@ pub(crate) fn prepare_writing_goal(request: &Value, view: Option<&Value>) -> Res
     if let Some(total) = request.get("totalWordTarget") {
         content["totalWordTarget"] = total.clone();
     }
-    if scope == "view" {
-        let view_id = request["viewId"]
+    if scope == "folder" {
+        let folder_id = request["folderId"]
             .as_str()
-            .ok_or_else(|| expected("Choose a saved view for this writing goal."))?;
-        ItemId::try_from(view_id)?;
-        let view = view.ok_or_else(|| expected("Writing goals need an active saved view."))?;
-        if view["meta"]["type"] != "workspace" || view["meta"]["state"] != "active" {
-            return Err(expected("Writing goals need an active saved view."));
+            .ok_or_else(|| expected("Choose a smart folder for this writing goal."))?;
+        ItemId::try_from(folder_id)?;
+        let folder =
+            folder.ok_or_else(|| expected("Writing goals need an active smart folder."))?;
+        if folder["meta"]["type"] != "smart_folder" || folder["meta"]["state"] != "active" {
+            return Err(expected("Writing goals need an active smart folder."));
         }
-        let query: crate::domain::project::query::QueryDocument =
-            serde_json::from_value(view["content"]["query"].clone())
-                .map_err(|error| expected(&format!("The workspace query is invalid: {error}")))?;
-        content["viewId"] = json!(view_id);
+        let query = crate::domain::project::folders::read_folder(&folder["content"])?.query;
+        content["folderId"] = json!(folder_id);
         content["query"] = json!(query);
-    } else if request.get("viewId").is_some() {
-        return Err(expected("All Notes goals cannot have a saved view."));
+    } else if request.get("folderId").is_some() {
+        return Err(expected("All notes goals cannot have a smart folder."));
     }
     let title = request["title"]
         .as_str()

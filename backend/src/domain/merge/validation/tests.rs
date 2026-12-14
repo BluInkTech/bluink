@@ -138,37 +138,32 @@ fn required_builtin_declaration_cannot_disappear_even_when_unused() {
 }
 
 #[test]
-fn removed_tags_and_labels_respect_active_owner_usage_rules() {
-    for kind in [NamedKind::Tag, NamedKind::Label] {
-        let declaration = named(kind.as_str(), "shared");
-        let declaration_id = declaration["id"].as_str().unwrap().to_owned();
-        let mut note = page(10);
-        if kind == NamedKind::Tag {
-            note["tags"] = json!(["shared"]);
-        } else {
-            note["content"]["document"]["content"][0]["attrs"]["labels"] = json!(["shared"]);
-        }
-        let base = snapshot(&[declaration, note.clone()]);
-        let candidate = snapshot(&[note.clone()]);
-        let report = check(
-            std::slice::from_ref(&declaration_id),
-            &base,
-            &candidate,
-            &base,
-            &candidate,
-        );
-        assert!(issue(&report, &id(10), &Dependency::named(kind, "shared")));
-        note["meta"]["state"] = json!("archived");
-        let candidate = snapshot(&[note]);
-        let report = check(
-            &[declaration_id, id(10)],
-            &base,
-            &candidate,
-            &base,
-            &candidate,
-        );
-        assert_eq!(report.violations, []);
-    }
+fn removed_labels_respect_active_owner_usage_rules() {
+    let dependency = Dependency::named(NamedKind::Label, "shared");
+    let declaration = named("label", "shared");
+    let declaration_id = declaration["id"].as_str().unwrap().to_owned();
+    let mut note = page(10);
+    note["content"]["document"]["content"][0]["attrs"]["labels"] = json!(["shared"]);
+    let base = snapshot(&[declaration, note.clone()]);
+    let candidate = snapshot(&[note.clone()]);
+    let report = check(
+        std::slice::from_ref(&declaration_id),
+        &base,
+        &candidate,
+        &base,
+        &candidate,
+    );
+    assert!(issue(&report, &id(10), &dependency));
+    note["meta"]["state"] = json!("archived");
+    let candidate = snapshot(&[note]);
+    let report = check(
+        &[declaration_id, id(10)],
+        &base,
+        &candidate,
+        &base,
+        &candidate,
+    );
+    assert_eq!(report.violations, []);
 }
 
 #[test]
@@ -220,53 +215,33 @@ fn page_archival_detects_incoming_tasks_and_validates_a_repaired_candidate() {
 }
 
 #[test]
-fn default_workspace_is_checked_even_without_an_item_change() {
-    let base = snapshot(&[]);
-    let mut candidate = snapshot(&[]);
-    candidate.items.remove(&id(1));
-    let report = check(&[], &base, &base, &base, &candidate);
-    assert!(issue(&report, "bluink.json", &Dependency::Item(id(1))));
-}
-
-#[test]
-fn existing_pins_survive_archival_but_new_pins_require_an_active_workspace() {
-    let other = workspace(2);
-    let mut note = page(10);
-    note["pins"] = json!([id(2)]);
-    let base = snapshot(&[other.clone(), note.clone()]);
-    let mut archived = other.clone();
+fn an_active_dashboard_needs_its_smart_folder_active() {
+    let mut folder = all_notes(2);
+    folder["content"].as_object_mut().unwrap().remove("builtin");
+    folder["meta"]["title"] = json!("Drafts");
+    let mut dashboard = record(
+        &id(10),
+        "dashboard",
+        json!({"folderId":id(2),"position":"i","widgets":[]}),
+    );
+    dashboard["meta"]["title"] = json!("Review");
+    let base = snapshot(&[folder.clone(), dashboard.clone()]);
+    let mut archived = folder;
     archived["meta"]["state"] = json!("archived");
-    let candidate = snapshot(&[archived.clone(), note.clone()]);
-    assert_eq!(
-        check(&[id(2)], &base, &candidate, &base, &candidate).violations,
-        []
-    );
-    let pinned_branch = snapshot(&[other.clone(), note.clone()]);
-    note.as_object_mut().unwrap().remove("pins");
-    let unpinned = snapshot(&[other, note.clone()]);
-    let archived_branch = snapshot(&[archived, note]);
-    assert_eq!(
-        check(
-            &[id(2), id(10)],
-            &unpinned,
-            &candidate,
-            &unpinned,
-            &candidate
-        )
-        .violations,
-        []
-    );
+    // Archiving the folder without its dashboard is found from the folder alone.
+    let candidate = snapshot(&[archived.clone(), dashboard.clone()]);
     assert!(issue(
-        &check(
-            &[id(2), id(10)],
-            &unpinned,
-            &pinned_branch,
-            &archived_branch,
-            &candidate
-        ),
+        &check(&[id(2)], &base, &candidate, &base, &candidate),
         &id(10),
         &Dependency::Item(id(2))
     ));
+    let mut gone = dashboard;
+    gone["meta"]["state"] = json!("archived");
+    let together = snapshot(&[archived, gone]);
+    assert_eq!(
+        check(&[id(2), id(10)], &base, &together, &base, &together).violations,
+        []
+    );
 }
 
 #[test]
@@ -274,7 +249,6 @@ fn unknown_metadata_and_free_facets_remain_supported() {
     let base = snapshot(&[page(10)]);
     let mut note = page(10);
     note["meta"]["custom"] = json!({"extension":true});
-    note["tags"] = json!(["undeclared"]);
     note["content"]["document"]["content"][0]["attrs"]["labels"] = json!(["undeclared"]);
     let candidate = snapshot(&[note]);
     let report = check(&[id(10)], &base, &candidate, &base, &candidate);
@@ -283,11 +257,11 @@ fn unknown_metadata_and_free_facets_remain_supported() {
 }
 
 #[test]
-fn cosmetic_changes_do_not_expand_to_fifty_thousand_tag_owners() {
-    let tag = named("tag", "shared");
+fn cosmetic_changes_do_not_expand_to_fifty_thousand_label_owners() {
+    let tag = named("label", "shared");
     let tag_id = tag["id"].as_str().unwrap().to_owned();
     let mut base = snapshot(std::slice::from_ref(&tag));
-    let dependency = Dependency::named(NamedKind::Tag, "shared");
+    let dependency = Dependency::named(NamedKind::Label, "shared");
     base.incoming
         .insert(dependency, (10000..60000).map(id).collect());
     let mut changed = tag;
@@ -309,7 +283,7 @@ fn cosmetic_changes_do_not_expand_to_fifty_thousand_tag_owners() {
 
 #[test]
 fn missing_dependency_index_stops_instead_of_scanning_or_assuming_unused() {
-    let tag = named("tag", "shared");
+    let tag = named("label", "shared");
     let tag_id = tag["id"].as_str().unwrap().to_owned();
     let mut base = snapshot(&[tag]);
     base.fail_lookup = true;
@@ -330,11 +304,11 @@ fn missing_dependency_index_stops_instead_of_scanning_or_assuming_unused() {
 
 #[test]
 fn stale_reverse_candidates_are_verified_and_missing_records_are_not_errors() {
-    let tag = named("tag", "shared");
+    let tag = named("label", "shared");
     let tag_id = tag["id"].as_str().unwrap().to_owned();
     let mut base = snapshot(&[tag, page(10)]);
     base.incoming.insert(
-        Dependency::named(NamedKind::Tag, "shared"),
+        Dependency::named(NamedKind::Label, "shared"),
         [id(10), id(11)].into_iter().collect(),
     );
     let candidate = snapshot(&[page(10)]);
@@ -405,8 +379,15 @@ fn full_restore_and_incremental_checks_share_property_and_owner_rules() {
     assert!(
         candidate::validate(
             &config(),
-            candidate.items.keys().map(String::as_str),
-            |id| Ok(candidate.items[id].clone())
+            &candidate
+                .items
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            |batch, _| Ok(batch
+                .iter()
+                .map(|id| candidate.items[*id].clone())
+                .collect())
         )
         .is_err()
     );

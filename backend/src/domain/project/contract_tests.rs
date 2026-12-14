@@ -45,7 +45,7 @@ impl Project {
     }
 
     fn pending(&self) -> Vec<Value> {
-        crate::domain::test_support::activity_events(&self.root)
+        crate::domain::test_support::activity_pending(&self.root)
     }
 }
 
@@ -55,7 +55,7 @@ fn page_content(text: &str) -> Value {
 }
 
 #[test]
-fn task_completion_events_follow_transitions_without_counting_task_edits_as_writing() {
+fn task_completions_follow_transitions_without_counting_task_edits_as_writing() {
     let project = Project::new();
     let note = project.write(
         json!({"meta": {"type": "page", "title": "Chapter"},
@@ -65,23 +65,28 @@ fn task_completion_events_follow_transitions_without_counting_task_edits_as_writ
     let id = note["id"].as_str().unwrap();
     let task = project.write(json!({"meta":{"type":"task","title":"Revise chapter"},"content":{"noteId":id,"text":"Revise chapter"}}), None);
     let task_id = task["id"].as_str().unwrap();
+    let counts = |field: &str| project.pending()[0][field].clone();
     assert_eq!(project.pending().len(), 1);
+    assert_eq!(
+        (counts("editingEvents"), counts("tasksCompleted")),
+        (json!(1), json!(0))
+    );
     let complete_content =
         json!({"noteId":id,"text":"Revise chapter","completedAt":"2026-10-09T10:01:00.000Z"});
     let complete = project.write(
         json!({"id":task_id,"meta":{},"content":complete_content}),
         task["revision"].as_str(),
     );
-    let events = project.pending();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[1]["itemId"], id);
-    assert_eq!(events[1]["sourceItemId"], task_id);
-    assert_eq!(events[1]["revision"], complete["revision"]);
+    // A completed task credits its page.
+    let rows = project.pending();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["pageId"], id);
+    assert_eq!(counts("tasksCompleted"), 1);
     let unchanged = project.write(
         json!({"id":task_id,"meta":{},"content":complete_content}),
         complete["revision"].as_str(),
     );
-    assert_eq!(project.pending().len(), 2);
+    assert_eq!(counts("tasksCompleted"), 1);
     let reopened = project.write(
         json!({"id":task_id,"meta":{},"content":{"noteId":id,"text":"Revise chapter"}}),
         unchanged["revision"].as_str(),
@@ -90,22 +95,8 @@ fn task_completion_events_follow_transitions_without_counting_task_edits_as_writ
         json!({"id":task_id,"meta":{},"content":complete_content}),
         reopened["revision"].as_str(),
     );
-    assert_eq!(
-        project
-            .pending()
-            .iter()
-            .filter(|e| e["kind"] == "task_completed")
-            .count(),
-        2
-    );
-    assert_eq!(
-        project
-            .pending()
-            .iter()
-            .filter(|e| e["kind"] == "content")
-            .count(),
-        1
-    );
+    assert_eq!(counts("tasksCompleted"), 2);
+    assert_eq!(counts("editingEvents"), 1);
     assert_eq!(
         crate::store::snapshots::read_project_item(&project.root, id)
             .unwrap()
@@ -130,29 +121,39 @@ fn readable_canonical_files_revisions_and_word_deltas_survive_reopening() {
     let ids = item::list_project_item_ids(&project.root).unwrap();
     assert_eq!(ids.len(), project.baseline + 1);
     assert!(ids.iter().any(|value| value == id));
-    assert!(
-        ids.contains(
-            &config::read_default_workspace(&project.root).unwrap()["id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        )
-    );
+    let config = crate::store::snapshots::read_project_config(&project.root)
+        .unwrap()
+        .unwrap();
+    assert!(ids.contains(&config["startPage"]["id"].as_str().unwrap().to_owned()));
     let changed = project.write(
         json!({"id": id, "meta": {},
         "content": page_content("A revised portable note.")}),
         first["revision"].as_str(),
     );
-    let events = project.pending();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[1]["wordsAdded"], 0);
-    assert_eq!(events[1]["netWordChange"], -2);
-    let snapshot = crate::store::Store::shared(&project.root)
+    let rows = project.pending();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            &rows[0]["wordsAdded"],
+            &rows[0]["wordsDeleted"],
+            &rows[0]["editingEvents"]
+        ),
+        (&json!(6), &json!(2), &json!(2))
+    );
+    // SQLite keeps only the digests of the superseded revision; Git keeps it.
+    let matches = crate::store::Store::shared(&project.root)
         .unwrap()
-        .read(|tx| crate::store::item::read_revision(tx, id, first["revision"].as_str().unwrap()))
-        .unwrap()
+        .read(|tx| {
+            let header = crate::store::item::read_header(tx, id)?.unwrap();
+            crate::store::item::base_matches(
+                tx,
+                header.id,
+                first["revision"].as_str().unwrap(),
+                &first,
+            )
+        })
         .unwrap();
-    assert_eq!(snapshot, first);
+    assert!(matches);
     config::open_or_create_project(&project.root, "UTC").unwrap();
     assert_eq!(
         crate::store::snapshots::read_project_item(&project.root, id)
@@ -226,7 +227,7 @@ fn nested_blocks_keep_unique_stable_ids_when_content_is_copied() {
 }
 
 #[test]
-fn archiving_a_target_preserves_authored_links_and_direct_pin_membership() {
+fn archiving_a_target_preserves_authored_links() {
     let project = Project::new();
     let target = project.write(
         json!({"meta": {"type": "page", "title": "Target"}, "content": page_content("Target")}),
@@ -237,17 +238,6 @@ fn archiving_a_target_preserves_authored_links_and_direct_pin_membership() {
         "type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Target",
             "marks": [{"type": "link", "attrs": {"href": format!("/?note={target_id}")}}]}]}]
     }}}), None);
-    let view = project.write(
-        json!({"meta": {"type": "workspace", "title": "Saved view"}, "content": crate::domain::project::workspace::initial_content()}),
-        None,
-    );
-    let main = config::read_default_workspace(&project.root).unwrap();
-    let scope = main["id"].as_str().unwrap();
-    let pinned = project.write(
-        json!({"id": target_id, "meta": {}, "pins": [view["id"], scope, view["id"]]}),
-        target["revision"].as_str(),
-    );
-    assert_eq!(pinned["pins"], json!([scope, view["id"]]));
     crate::store::commands::metadata(
         &project.store(),
         target_id,

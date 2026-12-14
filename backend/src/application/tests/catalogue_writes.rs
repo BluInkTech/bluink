@@ -361,17 +361,115 @@ mod properties {
 mod facets {
     use crate::application::catalogue_writes::*;
     use crate::domain::project::facets::initialize;
+    use serde_json::json;
 
     #[test]
-    fn facet_keys_preserve_hierarchy_and_only_active_declarations_can_be_removed() {
+    fn label_keys_are_flat_and_only_active_declarations_can_be_removed() {
         let root = tempfile::tempdir().unwrap();
         initialize(root.path()).unwrap();
         let store = crate::store::Store::shared(root.path()).unwrap();
-        create_facet(&store, "tag", "births/1900").unwrap();
-        assert!(create_facet(&store, "tag", "births/1900").is_err());
-        assert!(create_facet(&store, "label", "bad/path").is_err());
-        crate::store::commands::archive_named(&store, "tag", "births/1900").unwrap();
-        assert!(crate::store::commands::archive_named(&store, "tag", "births/1900").is_err());
+        create_label(&store, "needs_review").unwrap();
+        assert!(create_label(&store, "needs_review").is_err());
+        assert!(create_label(&store, "bad/path").is_err());
+        crate::store::commands::archive_named(&store, "label", "needs_review").unwrap();
+        assert!(crate::store::commands::archive_named(&store, "label", "needs_review").is_err());
+        drop(store);
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn tag_names_are_unique_without_case_and_renaming_writes_only_the_tag() {
+        let root = tempfile::tempdir().unwrap();
+        initialize(root.path()).unwrap();
+        let store = crate::store::Store::shared(root.path()).unwrap();
+        let tag = create_tag(&store, "  Weekly review ").unwrap();
+        assert_eq!(tag.name, "Weekly review");
+        assert!(crate::domain::project::identity::is_item_id(&tag.id));
+        // Names are unique among active tags in any case, and checked as named.
+        for name in ["weekly REVIEW", "", "#review", "say \"hi\""] {
+            assert!(create_tag(&store, name).is_err(), "{name}");
+        }
+        let other = create_tag(&store, "Errands").unwrap();
+        assert!(rename_tag(&store, &other.id, "WEEKLY review").is_err());
+        let note = crate::store::commands::write(
+            &store,
+            json!({"meta":{"type":"page","title":"Note"},"tags":[tag.id],"content":{"document":{"type":"doc","content":[{"type":"paragraph"}]}}}),
+            None,
+            "2026-11-25",
+        )
+        .unwrap();
+        let before = store
+            .read(|tx| crate::store::item::read(tx, note["id"].as_str().unwrap(), true))
+            .unwrap()
+            .unwrap();
+        let renamed = rename_tag(&store, &tag.id, "Review").unwrap();
+        assert_eq!(renamed.id, tag.id);
+        assert_eq!(renamed.name, "Review");
+        let record = store
+            .read(|tx| crate::store::item::read(tx, &tag.id, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record["meta"]["title"], "Review");
+        assert_eq!(record["content"]["name"], "Review");
+        // The note is untouched and still has the tag by its ID.
+        let after = store
+            .read(|tx| crate::store::item::read(tx, note["id"].as_str().unwrap(), true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before);
+        assert_eq!(note["tags"], json!([tag.id]));
+        assert_eq!(
+            store
+                .read(|tx| crate::store::edges::tags_of(tx, note["id"].as_str().unwrap()))
+                .unwrap(),
+            std::slice::from_ref(&tag.id)
+        );
+        // A case-only rename of the same tag is not a clash with itself.
+        rename_tag(&store, &tag.id, "review").unwrap();
+        // A used tag cannot be removed; an unused one can, and frees its name.
+        assert!(remove_tag(&store, &tag.id).is_err());
+        remove_tag(&store, &other.id).unwrap();
+        assert!(remove_tag(&store, &other.id).is_err());
+        create_tag(&store, "errands").unwrap();
+        drop(store);
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn local_writes_add_only_known_tags() {
+        let root = tempfile::tempdir().unwrap();
+        initialize(root.path()).unwrap();
+        let store = crate::store::Store::shared(root.path()).unwrap();
+        let unknown = uuid::Uuid::now_v7().to_string();
+        let page = |tags: serde_json::Value| json!({"meta":{"type":"page","title":"Note"},"tags":tags,"content":{"document":{"type":"doc","content":[{"type":"paragraph"}]}}});
+        let error =
+            crate::store::commands::write(&store, page(json!([unknown])), None, "2026-11-25")
+                .unwrap_err();
+        assert!(error.to_string().contains("Unknown tag."), "{error}");
+        // A tag key is not an ID.
+        assert!(
+            crate::store::commands::write(&store, page(json!(["research"])), None, "2026-11-25")
+                .is_err()
+        );
+        let tag = create_tag(&store, "Research").unwrap();
+        let note = crate::store::commands::write(&store, page(json!([tag.id])), None, "2026-11-25")
+            .unwrap();
+        let error = crate::store::edges::set_item_tags(
+            &store,
+            note["id"].as_str().unwrap(),
+            vec![tag.id.clone(), unknown],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Unknown tag."), "{error}");
+        // An update never changes tags; they are set beside the note.
+        let error = crate::store::commands::write(
+            &store,
+            json!({"id":note["id"],"meta":{"type":"page","title":"Note"},"tags":[tag.id],"content":{"document":{"type":"doc","content":[{"type":"paragraph"}]}}}),
+            note["revision"].as_str(),
+            "2026-11-25",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("set_item_tags"), "{error}");
         drop(store);
         root.close().unwrap();
     }

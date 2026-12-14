@@ -137,9 +137,11 @@ fn main() -> Result<()> {
         version.https(),
         version.ssh()
     );
+    // HTTPS and SSH remotes go through the installed git; libgit2 serves
+    // local history and folder remotes only.
     require(
-        version.vendored() && version.https() && version.ssh(),
-        "Vendored Git with HTTPS and SSH is required",
+        version.vendored() && !version.https() && !version.ssh(),
+        "Vendored Git without network transports is required",
     )?;
     let fixture = tempfile::tempdir()?;
     let parent = init(fixture.path(), false)?;

@@ -7,6 +7,10 @@ pub(crate) mod schema;
 #[cfg(test)]
 pub(crate) mod fixtures;
 
+use jiff::{
+    ToSpan,
+    civil::{self, Date},
+};
 use std::collections::HashSet;
 
 pub(crate) fn is_builtin_field(field: &str) -> bool {
@@ -27,6 +31,7 @@ pub(crate) fn is_builtin_field(field: &str) -> bool {
             | "published_on"
             | "open_tasks"
             | "task_progress"
+            | "due_or_start"
     )
 }
 
@@ -54,17 +59,6 @@ fn is_flat_facet_key(value: &str) -> bool {
     })
 }
 
-fn is_tag_key(value: &str) -> bool {
-    let segments = value.split('/').collect::<Vec<_>>();
-    !segments.is_empty()
-        && segments.iter().enumerate().all(|(index, segment)| {
-            is_flat_facet_key(segment)
-                || (index > 0
-                    && segment.len() <= 4
-                    && !segment.is_empty()
-                    && segment.chars().all(|character| character.is_ascii_digit()))
-        })
-}
 fn absolute_date_prefix(value: &str) -> Option<String> {
     let valid = matches!(value.len(), 4 | 7 | 10)
         && value
@@ -96,7 +90,7 @@ fn absolute_date_prefix(value: &str) -> Option<String> {
         7 => format!("{value}-01"),
         _ => value.to_owned(),
     };
-    chrono::NaiveDate::parse_from_str(&full, "%Y-%m-%d").ok()?;
+    Date::strptime("%Y-%m-%d", &full).ok()?;
     Some(value.to_owned())
 }
 
@@ -114,15 +108,11 @@ pub(crate) const RELATIVE_DATES: [&str; 7] = [
 
 /// The days a relative date covers, from its first day up to, not including,
 /// the day after its last. `last_7d` ends today; `next_7d` starts today.
-pub(crate) fn relative_date_range(
-    value: &str,
-    today: chrono::NaiveDate,
-) -> Option<(chrono::NaiveDate, chrono::NaiveDate)> {
-    let day = chrono::Duration::days;
+pub(crate) fn relative_date_range(value: &str, today: Date) -> Option<(Date, Date)> {
     let (start, end) = match value {
-        "today" => (today, today + day(1)),
-        "yesterday" => (today - day(1), today),
-        "tomorrow" => (today + day(1), today + day(2)),
+        "today" => (today, today.tomorrow().ok()?),
+        "yesterday" => (today.yesterday().ok()?, today),
+        "tomorrow" => (today.tomorrow().ok()?, today.checked_add(2.days()).ok()?),
         _ => {
             let (direction, days) = value.split_once('_')?;
             let days: i64 = days
@@ -132,8 +122,11 @@ pub(crate) fn relative_date_range(
                 .ok()
                 .filter(|days| (1..=366).contains(days))?;
             match direction {
-                "last" => (today - day(days - 1), today + day(1)),
-                "next" => (today, today + day(days)),
+                "last" => (
+                    today.checked_sub((days - 1).days()).ok()?,
+                    today.tomorrow().ok()?,
+                ),
+                "next" => (today, today.checked_add(days.days()).ok()?),
                 _ => return None,
             }
         }
@@ -142,9 +135,7 @@ pub(crate) fn relative_date_range(
 }
 
 pub(crate) fn is_relative_date(value: &str) -> bool {
-    chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
-        .and_then(|day| relative_date_range(value, day))
-        .is_some()
+    relative_date_range(value, civil::date(2000, 1, 1)).is_some()
 }
 
 pub(crate) fn item_type_values() -> impl Iterator<Item = &'static str> {

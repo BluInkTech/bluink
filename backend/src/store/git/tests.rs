@@ -5,61 +5,58 @@ use crate::store::{
     item::{self, ExpectedRevision, PreparedItem},
 };
 use crate::versioning::checkpoints;
-use rusqlite::{
-    hooks::{AuthAction, AuthContext, Authorization},
-    params,
-};
+use rusqlite::params;
 use serde_json::{Value, json};
 use std::io::{Seek, Write};
 use uuid::Uuid;
 
 fn seed(store: &Store) -> Value {
     let value=crate::store::commands::assemble_item(&json!({
-        "meta":{"type":"page","title":"Original"},"tags":["history","writing"],
+        "meta":{"type":"page","title":"Original"},
         "content":{"document":{"type":"doc","content":[{"type":"paragraph","attrs":{"id":"first"},"content":[{"type":"text","text":"Original prose"}]}]}}
     }),None,"UTC").unwrap();
     let prepared = PreparedItem::new(&value).unwrap();
     let copy = value.clone();
     store.write(move |tx|{
         prepared.install(tx,ExpectedRevision::New)?;
+        crate::store::edges::put_tags(tx,copy["id"].as_str().unwrap(),&["01a0e2a0-0000-7000-8000-000000007001","01a0e2a0-0000-7000-8000-000000007002"])?;
         tx.execute("UPDATE project_state SET generation=1",[])?;
         git::mark_item_dirty(tx,copy["id"].as_str().unwrap(),copy["revision"].as_str().unwrap(),1)?;
+        crate::store::edges::mark_dirty(tx,copy["id"].as_str().unwrap(),1)?;
         let project:String=tx.query_row("SELECT project_uuid FROM project_state",[],|row|row.get(0))?;
-        git::put_record(tx,"bluink.json",&json!({"format":"bluink-project","formatVersion":20,"id":project,"defaultWorkspaceId":Uuid::now_v7().to_string(),"analytics":{"timezone":"UTC","eventRetentionDays":14}}),&Uuid::now_v7().to_string(),1)?;
+        git::put_record(tx,"bluink.json",&json!({"format":"bluink-project","formatVersion":20,"id":project,"startPage":{"kind":"dashboard","id":Uuid::now_v7().to_string()},"analytics":{"timezone":"UTC"}}),&Uuid::now_v7().to_string(),1)?;
         Ok(())
     }).unwrap();
     value
 }
 
 #[test]
-fn captures_pin_exact_headers_bodies_and_memberships_without_reading_prose() {
+fn a_checkpoint_reads_one_snapshot_and_clears_only_the_generations_it_read() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
     let value = seed(&store);
-    let capture = store
-        .write(|tx| {
-            tx.flush_prepared_statement_cache();
-            tx.authorizer(Some(|context: AuthContext<'_>| match context.action {
-                AuthAction::Read {
-                    table_name: "body",
-                    column_name: "content_json",
-                    ..
-                }
-                | AuthAction::Read {
-                    table_name: "block",
-                    column_name: "document_json",
-                    ..
-                } => Authorization::Deny,
-                _ => Authorization::Allow,
-            }))?;
-            let result = git::capture(tx, &Uuid::now_v7().to_string(), None, 1);
-            tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-            result
-        })
-        .unwrap();
     let uuid = value["id"].as_str().unwrap().to_owned();
     let revision = value["revision"].as_str().unwrap().to_owned();
-    let edited_uuid = uuid.clone();
+    let (capture, captured) = store
+        .read(|tx| {
+            let capture = git::capture(tx, None)?;
+            let item_path = capture
+                .paths
+                .iter()
+                .map(|(path, _)| path)
+                .find(|path| path.starts_with("items/"))
+                .unwrap()
+                .clone();
+            let CapturedSource::Json(captured) = git::captured_source(tx, &item_path)? else {
+                panic!("expected captured JSON")
+            };
+            Ok((capture, captured))
+        })
+        .unwrap();
+    assert_eq!(captured, value);
+    assert!(capture.paths.iter().all(|(_, generation)| *generation == 1));
+    // A save while the checkpoint is built stays dirty for the next one.
+    let edited_uuid = uuid;
     store
         .write(move |tx| {
             let header = item::edit_metadata(
@@ -77,33 +74,22 @@ fn captures_pin_exact_headers_bodies_and_memberships_without_reading_prose() {
             )
         })
         .unwrap();
-    // The capture's revision pin, not a copied header, keeps the superseded revision
-    // and its body readable after its draft-recovery window has long expired.
-    crate::store::maintenance::prune(&store, i64::MAX).unwrap();
-    store
-        .read(|tx| {
-            let paths = git::captured_paths(tx, &capture.id)?;
-            let item_path = paths
-                .iter()
-                .find(|path| path.starts_with("items/"))
-                .unwrap();
-            let CapturedSource::Json(captured) = git::captured_source(tx, &capture.id, item_path)?
-            else {
-                panic!("expected captured JSON")
-            };
-            assert_eq!(captured, value);
-            assert_ne!(item::read(tx, &uuid, true)?.unwrap(), captured);
-            Ok(())
-        })
-        .unwrap();
     let operation = store
         .write(move |tx| git::prepare_checkpoint(tx, &capture, &"a".repeat(40)))
         .unwrap();
+    assert_eq!(
+        store.read(git::pending_operations).unwrap()[0].captured,
+        operation.captured
+    );
     store
         .write(move |tx| git::acknowledge(tx, &operation, &operation.candidate_head))
         .unwrap();
     store
         .read(|tx| {
+            assert_eq!(
+                tx.query_row::<i64, _, _>("SELECT count(*) FROM dirty_path", [], |row| row.get(0))?,
+                1
+            );
             assert_eq!(
                 tx.query_row::<i64, _, _>(
                     "SELECT count(*) FROM dirty_path WHERE generation=2",
@@ -113,13 +99,7 @@ fn captures_pin_exact_headers_bodies_and_memberships_without_reading_prose() {
                 1
             );
             // Acknowledgement prunes all completed bookkeeping and its pins.
-            for table in [
-                "capture",
-                "capture_item",
-                "git_operation",
-                "revision_pin",
-                "object_pin",
-            ] {
+            for table in ["git_operation", "object_pin"] {
                 assert_eq!(
                     tx.query_row::<i64, _, _>(
                         &format!("SELECT count(*) FROM {table}"),
@@ -141,10 +121,13 @@ fn checkpoints_use_bare_git_and_canonical_encoder_without_item_files() {
     let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
     let value = seed(&store);
     checkpoints::initialize(root.path()).unwrap();
-    let head =
-        crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Test device")
-            .unwrap()
-            .unwrap();
+    let head = crate::versioning::test_support::checkpoint(
+        root.path(),
+        &store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     let repo = checkpoints::open(root.path()).unwrap();
     assert!(repo.is_bare());
     assert!(!root.path().join("items").exists());
@@ -164,8 +147,12 @@ fn checkpoints_use_bare_git_and_canonical_encoder_without_item_files() {
         crate::domain::project::canonical_json::to_vec(&value).unwrap()
     );
     assert_eq!(
-        crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Test device")
-            .unwrap(),
+        crate::versioning::test_support::checkpoint(
+            root.path(),
+            &store,
+            "00000000-0000-7000-8000-000000000001"
+        )
+        .unwrap(),
         Some(head)
     );
 }
@@ -177,10 +164,13 @@ fn recovery_handles_both_sides_of_ref_publication_and_rejects_outside_tip() {
         let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
         seed(&store);
         checkpoints::initialize(root.path()).unwrap();
-        let head =
-            crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Test")
-                .unwrap()
-                .unwrap();
+        let head = crate::versioning::test_support::checkpoint(
+            root.path(),
+            &store,
+            "00000000-0000-7000-8000-000000000001",
+        )
+        .unwrap()
+        .unwrap();
         let repo = checkpoints::open(root.path()).unwrap();
         let old = repo.find_commit(head).unwrap();
         let signature = git2::Signature::now("Fixture", "fixture@example.invalid").unwrap();
@@ -198,7 +188,7 @@ fn recovery_handles_both_sides_of_ref_publication_and_rejects_outside_tip() {
         let next = candidate.to_string();
         store
             .write(move |tx| {
-                let capture = git::capture(tx, &Uuid::now_v7().to_string(), Some(&previous), 1)?;
+                let capture = git::capture(tx, Some(&previous))?;
                 git::prepare_checkpoint(tx, &capture, &next)?;
                 Ok(())
             })
@@ -230,9 +220,10 @@ fn recovery_completes_partial_named_refs_after_reopen_and_preserves_newer_saves(
     let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
     let page = seed(&store);
     checkpoints::initialize(root.path()).unwrap();
-    let head = test_support::checkpoint(root.path(), &store, "device", "Test")
-        .unwrap()
-        .unwrap();
+    let head =
+        test_support::checkpoint(root.path(), &store, "00000000-0000-7000-8000-000000000001")
+            .unwrap()
+            .unwrap();
     let repo = checkpoints::open(root.path()).unwrap();
     let mut references = BTreeMap::new();
     for title in ["First milestone", "Second milestone"] {
@@ -241,7 +232,13 @@ fn recovery_completes_partial_named_refs_after_reopen_and_preserves_newer_saves(
             title: title.to_owned(),
             item_id: None,
         };
-        test_support::named_version(root.path(), &store, &request, "device", "Test").unwrap();
+        test_support::named_version(
+            root.path(),
+            &store,
+            &request,
+            "00000000-0000-7000-8000-000000000001",
+        )
+        .unwrap();
         let name = format!("refs/tags/bluink/versions/{}", request.request_id);
         let mut reference = repo.find_reference(&name).unwrap();
         references.insert(name, reference.target().unwrap().to_string());
@@ -316,7 +313,7 @@ fn recovery_completes_partial_named_refs_after_reopen_and_preserves_newer_saves(
 }
 
 #[test]
-fn verified_current_attachments_use_standard_bare_lfs_objects() {
+fn verified_current_attachments_use_digest_addressed_local_objects() {
     use crate::store::portable::Source;
     let root = tempfile::tempdir().unwrap();
     let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
@@ -325,7 +322,8 @@ fn verified_current_attachments_use_standard_bare_lfs_objects() {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(b"Attachment bytes").unwrap();
     file.rewind().unwrap();
-    let asset = checkpoints::install_asset(root.path(), &mut file).unwrap();
+    let asset =
+        checkpoints::install_asset(&checkpoints::open(root.path()).unwrap(), &mut file).unwrap();
     let oid = asset.oid().to_owned();
     let uuid = value["id"].as_str().unwrap().to_owned();
     let identity = crate::domain::project::identity::ItemId::try_from(uuid.as_str()).unwrap();
@@ -343,9 +341,28 @@ fn verified_current_attachments_use_standard_bare_lfs_objects() {
             git::put_asset(tx, &saved_path, Some(owner), &asset, 1)
         })
         .unwrap();
-    let head = crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Test")
-        .unwrap()
-        .unwrap();
+    let object = checkpoints::available_asset_path(root.path(), &oid, 16).unwrap();
+    std::fs::write(&object, b"Attachment bytez").unwrap();
+    let error = crate::versioning::test_support::checkpoint(
+        root.path(),
+        &store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("attachment history object is corrupt")
+    );
+    assert!(checkpoints::open(root.path()).unwrap().head().is_err());
+    std::fs::write(&object, b"Attachment bytes").unwrap();
+    let head = crate::versioning::test_support::checkpoint(
+        root.path(),
+        &store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     let repo = checkpoints::open(root.path()).unwrap();
     let entry = repo
         .find_commit(head)
@@ -355,15 +372,7 @@ fn verified_current_attachments_use_standard_bare_lfs_objects() {
         .get_path(std::path::Path::new(&path))
         .unwrap();
     let blob = repo.find_blob(entry.id()).unwrap();
-    let pointer = std::str::from_utf8(blob.content()).unwrap();
-    assert!(pointer.contains(&format!("oid sha256:{oid}")));
-    assert!(pointer.contains("size 16"));
-    let object = repo
-        .path()
-        .join("lfs/objects")
-        .join(&oid[..2])
-        .join(&oid[2..4])
-        .join(&oid);
+    assert_eq!(blob.content(), b"Attachment bytes");
     assert_eq!(std::fs::read(&object).unwrap(), b"Attachment bytes");
     store
         .read(|tx| {
@@ -384,13 +393,17 @@ fn verified_current_attachments_use_standard_bare_lfs_objects() {
     assert_eq!(restored, b"Attachment bytes");
     std::fs::remove_file(object).unwrap();
     let destination = tempfile::tempdir().unwrap();
-    assert!(source.open_asset(&path).is_err());
-    assert!(source.seed_history(destination.path()).is_err());
-    assert!(
+    assert!(source.open_asset(&path).is_ok());
+    assert_eq!(
+        source.seed_history(destination.path()).unwrap(),
+        Some(head.to_string())
+    );
+    assert_eq!(
         checkpoints::open(destination.path())
             .unwrap()
             .refname_to_id("refs/heads/main")
-            .is_err()
+            .unwrap(),
+        head
     );
 }
 
@@ -401,9 +414,13 @@ fn naming_an_unchanged_page_adds_indexed_history_without_an_extra_commit() {
     let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
     let value = seed(&store);
     checkpoints::initialize(root.path()).unwrap();
-    let first = crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Test")
-        .unwrap()
-        .unwrap();
+    let first = crate::versioning::test_support::checkpoint(
+        root.path(),
+        &store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     store
         .write(|tx| {
             let source: String = tx.query_row(
@@ -417,9 +434,13 @@ fn naming_an_unchanged_page_adds_indexed_history_without_an_extra_commit() {
             git::put_record(tx, "bluink.json", &value, &Uuid::now_v7().to_string(), 2)
         })
         .unwrap();
-    let second = crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Test")
-        .unwrap()
-        .unwrap();
+    let second = crate::versioning::test_support::checkpoint(
+        root.path(),
+        &store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     assert_ne!(first, second);
     let request = HistoryRequest {
         item_id: Some(value["id"].as_str().unwrap().to_owned()),
@@ -437,8 +458,7 @@ fn naming_an_unchanged_page_adds_indexed_history_without_an_extra_commit() {
         root.path(),
         &store,
         &name,
-        "device",
-        "Test",
+        "00000000-0000-7000-8000-000000000001",
     )
     .unwrap();
     assert_eq!(named.commit_id, second.to_string());
@@ -447,8 +467,7 @@ fn naming_an_unchanged_page_adds_indexed_history_without_an_extra_commit() {
             root.path(),
             &store,
             &name,
-            "device",
-            "Test"
+            "00000000-0000-7000-8000-000000000001"
         )
         .unwrap(),
         named
@@ -498,15 +517,20 @@ fn theme_manifests_and_templates_keep_the_portable_text_policy() {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(bytes).unwrap();
         file.rewind().unwrap();
-        let asset = checkpoints::install_asset(root.path(), &mut file).unwrap();
+        let asset = checkpoints::install_asset(&checkpoints::open(root.path()).unwrap(), &mut file)
+            .unwrap();
         let path = format!("themes/theme-test/{name}");
         store
             .write(move |tx| git::put_asset(tx, &path, None, &asset, 1))
             .unwrap();
     }
-    let head = crate::versioning::test_support::checkpoint(root.path(), &store, "device", "Test")
-        .unwrap()
-        .unwrap();
+    let head = crate::versioning::test_support::checkpoint(
+        root.path(),
+        &store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     let repo = checkpoints::open(root.path()).unwrap();
     let tree = repo.find_commit(head).unwrap().tree().unwrap();
     let entry = tree
@@ -518,14 +542,7 @@ fn theme_manifests_and_templates_keep_the_portable_text_policy() {
             .get_path(std::path::Path::new(&format!("themes/theme-test/{name}")))
             .unwrap();
         let blob = repo.find_blob(entry.id()).unwrap();
-        if name == "picture.png" {
-            assert!(
-                blob.content()
-                    .starts_with(b"version https://git-lfs.github.com/spec/v1\n")
-            );
-        } else {
-            assert_eq!(blob.content(), bytes);
-        }
+        assert_eq!(blob.content(), bytes);
     }
 }
 
@@ -545,8 +562,7 @@ fn git_import_reads_captured_objects_and_copies_history_independently() {
             title: "Imported milestone".to_owned(),
             item_id: Some(value["id"].as_str().unwrap().to_owned()),
         },
-        "device",
-        "Test",
+        "00000000-0000-7000-8000-000000000001",
     )
     .unwrap();
     let destination = tempfile::tempdir().unwrap();

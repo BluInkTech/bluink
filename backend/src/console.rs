@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
 
+mod banner;
 mod model;
-#[cfg(all(test, unix))]
-mod pty;
+mod style;
+mod system;
 mod terminal;
 
 use std::io::IsTerminal;
@@ -13,7 +14,6 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crossbeam_channel::{Sender, bounded};
-use tokio::sync::mpsc;
 
 use crate::application::Application;
 use crate::diagnostics::DiagnosticEvent;
@@ -27,25 +27,28 @@ static START: Mutex<()> = Mutex::new(());
 pub(crate) struct ConsoleOptions {
     pub(crate) cli_version: String,
     pub(crate) mode: Option<String>,
-}
-
-pub(crate) struct ConsoleAction {
-    pub(crate) kind: String,
-    pub(crate) url: Option<String>,
+    /// This launch created the project.
+    pub(crate) new_project: bool,
+    /// The project's registered name, shown instead of its folder name.
+    pub(crate) project_name: Option<String>,
+    /// Where the browser opens when it is not Bluink's own address, such as a
+    /// development frontend.
+    pub(crate) open_url: Option<String>,
 }
 
 struct Core {
     options: ConsoleOptions,
-    /// Decided once, before any thread reads stdin: on Windows, inspecting a
-    /// stdin pipe blocks while another thread has a read pending on it.
+    /// Whether a person is at the terminal. Decided once, before any thread
+    /// reads stdin: on Windows, inspecting a stdin pipe blocks while another
+    /// thread has a read pending on it.
     interactive: bool,
     events: Sender<DiagnosticEvent>,
     application: Mutex<Option<Weak<Application>>>,
+    /// Kept apart from the application, which a startup failure drops before
+    /// the console reports it.
+    project: Mutex<String>,
     address: Mutex<Option<String>>,
-    actions: Mutex<Option<mpsc::Sender<ConsoleAction>>>,
     stop_requested: AtomicBool,
-    shutdown_requested: AtomicBool,
-    browser_pending: AtomicBool,
     errors: AtomicU64,
     warnings: AtomicU64,
     dropped: AtomicU64,
@@ -126,66 +129,38 @@ impl Core {
             .lock()
             .ok()
             .and_then(|current| current.as_ref().and_then(Weak::upgrade));
-        let mut status = application.map_or_else(model::Status::default, |application| {
-            application.status().map_or_else(
-                |_| model::Status {
-                    failed: true,
-                    phase: "Status unavailable".to_owned(),
-                    ..Default::default()
-                },
-                |status| {
-                    model::Status::from_value(
-                        application.project_root().display().to_string(),
-                        &status,
-                    )
-                },
-            )
-        });
-        status.stopping |= self.shutdown_requested.load(Ordering::Acquire);
-        status
+        let project = self
+            .project
+            .lock()
+            .map(|project| project.clone())
+            .unwrap_or_default();
+        application.map_or_else(
+            || model::Status {
+                project: project.clone(),
+                ..Default::default()
+            },
+            |application| {
+                application.status().map_or_else(
+                    |_| model::Status {
+                        project: project.clone(),
+                        failed: true,
+                        phase: "Status unavailable".to_owned(),
+                        ..Default::default()
+                    },
+                    |status| model::Status::from_value(project.clone(), &status),
+                )
+            },
+        )
     }
 
     fn address(&self) -> Option<String> {
         self.address.lock().ok().and_then(|address| address.clone())
-    }
-
-    fn action(&self, kind: &str) {
-        let url = if kind == "openBrowser" {
-            let Some(url) = self.address() else {
-                return;
-            };
-            if self.browser_pending.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            Some(url)
-        } else {
-            if self.shutdown_requested.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            None
-        };
-        if let Ok(actions) = self.actions.lock()
-            && let Some(actions) = &*actions
-            && actions
-                .try_send(ConsoleAction {
-                    kind: kind.to_owned(),
-                    url,
-                })
-                .is_err()
-        {
-            if kind == "shutdown" {
-                self.shutdown_requested.store(false, Ordering::Release);
-            } else {
-                self.browser_pending.store(false, Ordering::Release);
-            }
-        }
     }
 }
 
 /// One process-wide terminal owner.
 pub(crate) struct BluinkConsole {
     core: Arc<Core>,
-    actions: tokio::sync::Mutex<mpsc::Receiver<ConsoleAction>>,
     stop: tokio::sync::Mutex<()>,
 }
 
@@ -195,17 +170,14 @@ impl BluinkConsole {
             return Err(anyhow::Error::msg("Console mode must be auto or plain."));
         }
         let (events, incoming) = bounded(1_024);
-        let (actions, outgoing) = mpsc::channel(32);
         let core = Arc::new(Core {
             interactive: interactive(&options),
             options,
             events,
             application: Mutex::new(None),
+            project: Mutex::new(String::new()),
             address: Mutex::new(None),
-            actions: Mutex::new(Some(actions)),
             stop_requested: AtomicBool::new(false),
-            shutdown_requested: AtomicBool::new(false),
-            browser_pending: AtomicBool::new(false),
             errors: AtomicU64::new(0),
             warnings: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -229,9 +201,6 @@ impl BluinkConsole {
             .spawn(move || {
                 let result = terminal::run(&owner, &incoming);
                 owner.stop_requested.store(true, Ordering::Release);
-                if let Ok(mut actions) = owner.actions.lock() {
-                    actions.take();
-                }
                 result
             })?;
         *core
@@ -242,12 +211,12 @@ impl BluinkConsole {
         drop(startup);
         Ok(Self {
             core,
-            actions: tokio::sync::Mutex::new(outgoing),
             stop: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// Whether the full-screen console owns the terminal, including its input.
+    /// Whether a person is at the terminal: Bluink shows its banner and opens
+    /// the browser. Otherwise a script or supervisor reads plain output.
     pub(crate) fn interactive(&self) -> bool {
         self.core.interactive
     }
@@ -259,6 +228,12 @@ impl BluinkConsole {
             .lock()
             .map_err(|error| anyhow::anyhow!("{error}"))? =
             Some(Arc::downgrade(&application.inner));
+        *self
+            .core
+            .project
+            .lock()
+            .map_err(|error| anyhow::anyhow!("{error}"))? =
+            application.inner.project_root().display().to_string();
         Ok(())
     }
 
@@ -267,17 +242,6 @@ impl BluinkConsole {
         self.core
             .rss
             .store(rss_bytes.unwrap_or(0), Ordering::Relaxed);
-    }
-
-    pub(crate) async fn next_action(&self) -> Option<ConsoleAction> {
-        let action = self.actions.lock().await.recv().await;
-        if action
-            .as_ref()
-            .is_some_and(|action| action.kind == "openBrowser")
-        {
-            self.core.browser_pending.store(false, Ordering::Release);
-        }
-        action
     }
 
     pub(crate) async fn stop(&self) -> anyhow::Result<()> {
@@ -347,60 +311,37 @@ fn interactive(options: &ConsoleOptions) -> bool {
 mod tests {
     use super::*;
 
-    pub(super) fn fixture() -> (Arc<Core>, mpsc::Receiver<ConsoleAction>) {
+    pub(super) fn fixture() -> Arc<Core> {
         let (events, _) = bounded(1);
-        let (actions, outgoing) = mpsc::channel(4);
-        (
-            Arc::new(Core {
-                interactive: false,
-                options: ConsoleOptions {
-                    cli_version: "26.10.1-alpha".to_owned(),
-                    mode: Some("plain".to_owned()),
-                },
-                events,
-                application: Mutex::new(None),
-                address: Mutex::new(None),
-                actions: Mutex::new(Some(actions)),
-                stop_requested: AtomicBool::new(false),
-                shutdown_requested: AtomicBool::new(false),
-                browser_pending: AtomicBool::new(false),
-                errors: AtomicU64::new(0),
-                warnings: AtomicU64::new(0),
-                dropped: AtomicU64::new(0),
-                rss: AtomicU64::new(184 * 1_048_576),
-                started: Instant::now(),
-                worker: Mutex::new(None),
-                failure: Mutex::new(None),
-            }),
-            outgoing,
-        )
+        Arc::new(Core {
+            interactive: false,
+            options: ConsoleOptions {
+                cli_version: "26.10.1-alpha".to_owned(),
+                mode: Some("plain".to_owned()),
+                new_project: false,
+                project_name: None,
+                open_url: None,
+            },
+            events,
+            application: Mutex::new(None),
+            project: Mutex::new(String::new()),
+            address: Mutex::new(None),
+            stop_requested: AtomicBool::new(false),
+            errors: AtomicU64::new(0),
+            warnings: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            rss: AtomicU64::new(184 * 1_048_576),
+            started: Instant::now(),
+            worker: Mutex::new(None),
+            failure: Mutex::new(None),
+        })
     }
 
     #[test]
-    fn host_actions_require_a_ready_address_and_coalesce_shutdown() {
-        let (core, mut actions) = fixture();
-        core.action("openBrowser");
-        assert!(actions.try_recv().is_err());
-        *core.address.lock().unwrap() = Some("http://127.0.0.1:1234".to_owned());
-        for _ in 0..100 {
-            core.action("openBrowser");
-        }
-        assert_eq!(
-            actions.try_recv().unwrap().url.as_deref(),
-            Some("http://127.0.0.1:1234")
-        );
-        core.action("shutdown");
-        core.action("shutdown");
-        assert_eq!(actions.try_recv().unwrap().kind, "shutdown");
-        assert!(actions.try_recv().is_err());
-    }
-
-    #[test]
-    fn counts_precede_bounded_delivery_and_survive_history_eviction() {
-        let (mut core, _) = fixture();
+    fn counts_precede_bounded_delivery() {
+        let mut core = fixture();
         let (events, incoming) = bounded(1);
         Arc::get_mut(&mut core).unwrap().events = events;
-        let mut history = model::History::default();
         for _ in 0..1_100 {
             let event = DiagnosticEvent {
                 timestamp_ms: 1,
@@ -411,23 +352,20 @@ mod tests {
                 fields: std::collections::BTreeMap::new(),
                 spans: Vec::new(),
                 duration_ms: None,
+                detail: None,
             };
             core.admit(&event);
             core.deliver(&event);
-            history.push(&event);
         }
         assert_eq!(core.errors.load(Ordering::Relaxed), 1_100);
         assert_eq!(core.dropped.load(Ordering::Relaxed), 1_099);
         assert_eq!(incoming.len(), 1);
-        assert_eq!(history.evicted, 100);
     }
 
     #[test]
     fn rss_records_bytes_and_allows_unavailable() {
-        let (core, actions) = fixture();
         let console = BluinkConsole {
-            core,
-            actions: tokio::sync::Mutex::new(actions),
+            core: fixture(),
             stop: tokio::sync::Mutex::new(()),
         };
         console.update_rss(Some(1_048_576));
@@ -438,7 +376,7 @@ mod tests {
 
     #[test]
     fn poisoned_worker_ownership_still_joins_console_worker() {
-        let (core, actions) = fixture();
+        let core = fixture();
         let (finished, completion) = crossbeam_channel::bounded(1);
         let worker_core = Arc::clone(&core);
         *core.worker.lock().unwrap() = Some(std::thread::spawn(move || {
@@ -462,7 +400,6 @@ mod tests {
         });
         let console = BluinkConsole {
             core,
-            actions: tokio::sync::Mutex::new(actions),
             stop: tokio::sync::Mutex::new(()),
         };
         let runtime = tokio::runtime::Builder::new_current_thread()

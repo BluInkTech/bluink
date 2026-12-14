@@ -37,8 +37,9 @@ pub(crate) enum Predicate {
         value: String,
         mode: TextMode,
     },
+    /// Notes with this tag, by the tag's item ID.
     Tag {
-        key: String,
+        id: String,
     },
     Label {
         key: String,
@@ -80,7 +81,6 @@ pub(crate) enum Comparison {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) enum StatePredicate {
     Archived,
-    Pinned,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

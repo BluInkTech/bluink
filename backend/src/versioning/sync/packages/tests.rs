@@ -10,12 +10,12 @@ fn context() -> Context {
         left: Source::Commit {
             id: "left".into(),
             committer_time: 1,
-            device: "A".into(),
+            device: Some("00000000-0000-7000-8000-000000000001".into()),
         },
         right: Source::Commit {
             id: "right".into(),
             committer_time: 2,
-            device: "B".into(),
+            device: Some("00000000-0000-7000-8000-000000000002".into()),
         },
     }
 }

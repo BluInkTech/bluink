@@ -7,9 +7,9 @@ CREATE TABLE project_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     project_uuid TEXT NOT NULL UNIQUE,
     generation INTEGER NOT NULL CHECK (generation >= 0),
+    content_generation INTEGER NOT NULL DEFAULT 0 CHECK (content_generation >= 0),
     change_epoch TEXT NOT NULL,
     change_floor INTEGER NOT NULL CHECK (change_floor >= 0),
-    manifest_generation INTEGER NOT NULL CHECK (manifest_generation >= 0),
     projector_version INTEGER NOT NULL,
     CHECK (change_floor <= generation)
 ) STRICT;
@@ -22,12 +22,6 @@ CREATE TABLE maintenance_pin (
     created_ms INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE maintenance_state (
-    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    last_block_sweep_ms INTEGER NOT NULL
-) STRICT;
-INSERT INTO maintenance_state VALUES (1, CAST(unixepoch('subsec') * 1000 AS INTEGER));
-
 CREATE TABLE render_lease (id TEXT PRIMARY KEY, expires_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
 CREATE INDEX render_lease_expiry ON render_lease(expires_ms);
 
@@ -36,50 +30,18 @@ CREATE TABLE entity (
     uuid TEXT NOT NULL UNIQUE,
     named_kind TEXT,
     named_key TEXT,
+    -- The portable bucket of an item ID, as in items/<bucket>/: edge files
+    -- group membership edges by their source's bucket.
+    bucket TEXT CHECK (bucket IS NULL OR length(bucket) = 2),
     CHECK ((named_kind IS NULL) = (named_key IS NULL)),
     UNIQUE (named_kind, named_key)
 ) STRICT;
-
-CREATE TABLE block (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    digest BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
-    document_json TEXT NOT NULL
-        CHECK (json_valid(document_json) AND json_type(document_json) = 'object'),
-    stable_id TEXT GENERATED ALWAYS AS (json_extract(document_json, '$.attrs.id')) STORED NOT NULL
-) STRICT;
-
--- Resolve patch references without fetching unchanged subtree payloads.
-CREATE INDEX block_identity ON block(id, stable_id);
-
--- Derived from an immutable subtree once. Subsequent sparse saves can read
--- its facts without fetching or decoding the author's document_json.
-CREATE TABLE block_fact (
-    block_id INTEGER PRIMARY KEY REFERENCES block(id) ON DELETE CASCADE,
-    facts_json TEXT NOT NULL CHECK (json_valid(facts_json))
-) STRICT;
-
-CREATE TABLE body (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    content_json TEXT NOT NULL CHECK (json_valid(content_json)),
-    block_ids BLOB,
-    installed_generation INTEGER,
-    CHECK (
-        (block_ids IS NULL AND installed_generation IS NULL)
-        OR
-        (block_ids IS NOT NULL AND installed_generation IS NOT NULL
-         AND installed_generation > 0)
-    )
-) STRICT;
-
-CREATE INDEX body_by_installation
-    ON body(installed_generation, id)
-    WHERE installed_generation IS NOT NULL;
+CREATE INDEX entity_by_bucket ON entity(bucket) WHERE bucket IS NOT NULL;
 
 CREATE TABLE item (
     id INTEGER PRIMARY KEY REFERENCES entity(id),
     header_json TEXT NOT NULL
         CHECK (json_valid(header_json) AND json_type(header_json) = 'object'),
-    body_id INTEGER NOT NULL REFERENCES body(id),
     uuid TEXT COLLATE BINARY GENERATED ALWAYS AS
         (json_extract(header_json, '$.id')) STORED NOT NULL UNIQUE,
     revision TEXT GENERATED ALWAYS AS
@@ -101,34 +63,29 @@ CREATE TABLE item (
 
 CREATE INDEX item_by_modified ON item(type, state, modified_ms DESC, uuid ASC);
 CREATE INDEX item_by_title ON item(type, state, title_sort ASC, uuid ASC);
-CREATE INDEX item_by_body ON item(body_id);
 -- Query membership joins by local ID before page-sized headers are hydrated.
 CREATE INDEX item_query_header
     ON item(id, type, state, uuid, modified_ms, created_ms, title_sort);
 
-CREATE TABLE revision (
+-- The current content of an item, replaced whole on every content save. Its
+-- header is a separate row, so a metadata edit never rewrites the document.
+CREATE TABLE item_body (
+    item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
+    content_json TEXT NOT NULL CHECK (json_valid(content_json)),
+    content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64)
+) STRICT;
+
+-- SQLite keeps no old versions; Git does. A stale editor save sends its own
+-- base, which must match the hashes recorded when that revision was written.
+CREATE TABLE revision_hash (
     item_id INTEGER NOT NULL REFERENCES entity(id),
     revision_uuid TEXT NOT NULL,
-    header_json TEXT NOT NULL CHECK (json_valid(header_json)),
-    body_id INTEGER NOT NULL REFERENCES body(id),
-    memberships_json TEXT NOT NULL CHECK (json_valid(memberships_json)),
-    superseded_ms INTEGER NOT NULL,
+    header_sha256 TEXT NOT NULL CHECK (length(header_sha256) = 64),
+    content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),
+    recorded_ms INTEGER NOT NULL,
     PRIMARY KEY (item_id, revision_uuid)
 ) STRICT, WITHOUT ROWID;
-
-CREATE INDEX revision_by_expiry ON revision(superseded_ms);
-CREATE INDEX revision_by_body ON revision(body_id);
-
-CREATE TABLE revision_pin (
-    owner_kind TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    item_id INTEGER NOT NULL REFERENCES entity(id),
-    revision_uuid TEXT NOT NULL,
-    expires_ms INTEGER,
-    PRIMARY KEY (owner_kind, owner_id, item_id, revision_uuid)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX revision_pin_by_revision ON revision_pin(item_id, revision_uuid);
-CREATE INDEX revision_pin_by_expiry ON revision_pin(expires_ms) WHERE expires_ms IS NOT NULL;
+CREATE INDEX revision_hash_by_age ON revision_hash(recorded_ms);
 
 CREATE TABLE submission (
     item_id INTEGER NOT NULL REFERENCES entity(id),
@@ -145,20 +102,18 @@ CREATE INDEX submission_by_base ON submission(item_id, base_revision);
 CREATE INDEX submission_by_accepted ON submission(item_id, accepted_revision);
 CREATE INDEX submission_by_expiry ON submission(completed_ms);
 
-CREATE TABLE activity_event (
-    source_id INTEGER NOT NULL REFERENCES entity(id),
-    revision_uuid TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('content', 'task_completed')),
-    page_id INTEGER NOT NULL REFERENCES entity(id),
-    occurred_ms INTEGER NOT NULL,
+-- This device's writing since its last checkpoint sealed it into a stats record.
+CREATE TABLE activity_pending (
     day TEXT NOT NULL,
+    page_id INTEGER NOT NULL REFERENCES entity(id),
     words_added INTEGER NOT NULL CHECK (words_added >= 0),
     words_deleted INTEGER NOT NULL CHECK (words_deleted >= 0),
-    PRIMARY KEY (source_id, revision_uuid, kind)
+    editing_events INTEGER NOT NULL CHECK (editing_events >= 0),
+    tasks_completed INTEGER NOT NULL CHECK (tasks_completed >= 0),
+    PRIMARY KEY (day, page_id)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX activity_event_by_expiry ON activity_event(occurred_ms);
-CREATE INDEX activity_event_by_page ON activity_event(page_id, day);
 
+-- Every installed stats record plus activity_pending.
 CREATE TABLE activity_daily (
     day TEXT NOT NULL,
     page_id INTEGER NOT NULL REFERENCES entity(id),
@@ -170,6 +125,8 @@ CREATE TABLE activity_daily (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX activity_daily_by_page ON activity_daily(page_id, day);
 
+-- Tag ('tag') rows are authored data, canonical here and kept in Git as edge
+-- files. Every other kind is projected from authored content.
 CREATE TABLE relation (
     kind TEXT NOT NULL,
     source_id INTEGER NOT NULL REFERENCES entity(id),
@@ -261,6 +218,7 @@ CREATE TABLE item_projection (
     preview_image TEXT,
     analyzed_text_hash TEXT NOT NULL,
     page_links_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(page_links_json)='array'),
+    snippet_search_text TEXT,
     word_count INTEGER NOT NULL CHECK (word_count >= 0),
     export_facts_json TEXT CHECK (
         export_facts_json IS NULL OR json_valid(export_facts_json)
@@ -290,11 +248,6 @@ CREATE TABLE passage_label (
 
 CREATE INDEX passage_label_reverse ON passage_label(label_id, item_id, block_id);
 
-CREATE TABLE snippet_projection (
-    item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
-    search_text TEXT NOT NULL
-) STRICT;
-
 CREATE TABLE task_projection (
     item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
     note_id INTEGER NOT NULL REFERENCES entity(id),
@@ -306,25 +259,9 @@ CREATE TABLE task_projection (
 CREATE INDEX task_by_owner ON task_projection(note_id, completed_ms, item_id);
 CREATE INDEX task_by_due ON task_projection(due_day, item_id);
 
-CREATE TABLE decision_projection (
-    item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL,
-    target_key TEXT NOT NULL,
-    resolved INTEGER NOT NULL CHECK (resolved IN (0, 1)),
-    created_ms INTEGER NOT NULL
+CREATE TABLE open_decision (
+    item_id INTEGER PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE
 ) STRICT;
-
-CREATE INDEX decision_open
-    ON decision_projection(created_ms, item_id) WHERE resolved = 0;
-
-CREATE TABLE decision_target (
-    decision_id INTEGER NOT NULL
-        REFERENCES decision_projection(item_id) ON DELETE CASCADE,
-    target_id INTEGER NOT NULL REFERENCES entity(id),
-    PRIMARY KEY (decision_id, target_id)
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX decision_target_reverse ON decision_target(target_id, decision_id);
 
 CREATE VIRTUAL TABLE item_fts USING fts5(
     title,
@@ -350,17 +287,10 @@ CREATE TABLE change_batch (
     mode TEXT NOT NULL CHECK (mode IN ('items', 'reset')),
     domains_json TEXT NOT NULL CHECK (
         json_valid(domains_json) AND json_type(domains_json) = 'array'
+    ),
+    items_json TEXT NOT NULL CHECK (
+        json_valid(items_json) AND json_type(items_json) = 'array'
     )
 ) STRICT;
 
 CREATE INDEX change_batch_by_age ON change_batch(created_ms, generation);
-
-CREATE TABLE change_item (
-    generation INTEGER NOT NULL
-        REFERENCES change_batch(generation) ON DELETE CASCADE,
-    item_uuid TEXT NOT NULL,
-    item_type TEXT NOT NULL,
-    operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
-    revision_uuid TEXT,
-    PRIMARY KEY (generation, item_uuid)
-) STRICT, WITHOUT ROWID;

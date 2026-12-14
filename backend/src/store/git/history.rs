@@ -3,7 +3,6 @@
 use crate::store::{Error, Result};
 use rusqlite::{OptionalExtension, Transaction, params};
 
-#[derive(Clone)]
 pub(crate) struct Commit {
     pub(crate) oid: String,
     pub(crate) seconds: i64,
@@ -57,31 +56,53 @@ pub(crate) fn cached_name(
     Ok(tx.query_row("SELECT version_id,title,item_uuid,commit_oid FROM history_name WHERE ref_name=?1 AND tag_oid=?2 AND validator_version=1",params![reference,tag],|row|Ok(Name{reference:reference.to_owned(),tag:tag.to_owned(),value:crate::versioning::model::NamedVersion{id:row.get(0)?,title:row.get(1)?,item_id:row.get(2)?,commit_id:row.get(3)?}})).optional()?)
 }
 
+/// Cache immutable facts without making the commit visible in Page History.
+pub(crate) fn install_commit(tx: &Transaction<'_>, commit: &Commit) -> Result<()> {
+    let inserted = tx.execute("INSERT INTO history_commit(oid,committed_seconds,message) VALUES (?1,?2,?3) ON CONFLICT(oid) DO NOTHING",params![commit.oid,commit.seconds,commit.message])?;
+    if inserted != 0 {
+        let mut write =
+            tx.prepare_cached("INSERT INTO history_item(item_uuid,commit_oid) VALUES (?1,?2)")?;
+        for item in &commit.items {
+            write.execute(params![item, commit.oid])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn install(tx: &Transaction<'_>, projection: &Projection) -> Result<()> {
     for commit in &projection.commits {
-        tx.execute("INSERT INTO history_commit(oid,committed_seconds,message) VALUES (?1,?2,?3) ON CONFLICT(oid) DO NOTHING",params![commit.oid,commit.seconds,commit.message])?;
-        for item in &commit.items {
-            tx.execute("INSERT INTO history_item(item_uuid,commit_oid) VALUES (?1,?2) ON CONFLICT DO NOTHING",params![item,commit.oid])?;
-        }
+        install_commit(tx, commit)?;
     }
     match &projection.order {
         Order::Unchanged => {}
         Order::Prepend(oid) => {
-            // Negative order keys allow one local child to prepend without
-            // rewriting the existing 10k-commit traversal after every save.
-            tx.execute("INSERT INTO history_reachable(commit_oid,position) SELECT ?1,coalesce(min(position),0)-1 FROM history_reachable",[oid])?;
+            // Negative keys prepend a local checkpoint without renumbering history.
+            let updated = tx.execute(
+                "UPDATE history_commit SET position=(SELECT coalesce(min(position),0)-1 FROM history_commit WHERE position IS NOT NULL)
+                 WHERE oid=?1 AND position IS NULL",
+                [oid],
+            )?;
+            if updated != 1 {
+                return Err(Error::corrupt("Cannot prepend this commit to history."));
+            }
         }
         Order::Replace(order) => {
-            tx.execute("DELETE FROM history_reachable", [])?;
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO history_reachable(commit_oid,position) VALUES (?1,?2)",
+            tx.execute(
+                "UPDATE history_commit SET position=NULL WHERE position IS NOT NULL",
+                [],
+            )?;
+            let mut place = tx.prepare_cached(
+                "UPDATE history_commit SET position=?2 WHERE oid=?1 AND position IS NULL",
             )?;
             for (index, oid) in order.iter().enumerate() {
-                insert.execute(params![
+                if place.execute(params![
                     oid,
                     i64::try_from(index)
                         .map_err(|_| Error::Invalid("History is too large.".to_owned()))?
-                ])?;
+                ])? != 1
+                {
+                    return Err(Error::corrupt("Cannot place this commit in history."));
+                }
             }
         }
     }
@@ -116,7 +137,7 @@ pub(crate) fn page(
         .as_deref()
         .map(|oid| {
             tx.query_row::<i64, _, _>(
-                "SELECT position FROM history_reachable WHERE commit_oid=?1",
+                "SELECT position FROM history_commit WHERE oid=?1 AND position IS NOT NULL",
                 [oid],
                 |row| row.get(0),
             )
@@ -131,15 +152,13 @@ pub(crate) fn page(
     }
     let limit = request.limit.unwrap_or(40).clamp(1, 100);
     let query = if request.item_id.is_some() {
-        "SELECT c.oid,c.message,c.committed_seconds FROM history_commit c
-        JOIN history_reachable r ON r.commit_oid=c.oid WHERE r.position>?1
+        "SELECT c.oid,c.message,c.committed_seconds FROM history_commit c WHERE c.position>?1
         AND c.oid IN (SELECT commit_oid FROM history_item WHERE item_uuid=?2
             UNION SELECT commit_oid FROM history_name WHERE item_uuid=?2)
-        ORDER BY r.position LIMIT ?3"
+        ORDER BY c.position LIMIT ?3"
     } else {
-        "SELECT c.oid,c.message,c.committed_seconds FROM history_reachable r
-        JOIN history_commit c ON c.oid=r.commit_oid WHERE r.position>?1 AND ?2 IS NULL
-        ORDER BY r.position LIMIT ?3"
+        "SELECT c.oid,c.message,c.committed_seconds FROM history_commit c WHERE c.position>?1 AND ?2 IS NULL
+        ORDER BY c.position LIMIT ?3"
     };
     let mut statement = tx.prepare_cached(query)?;
     let mut entries = statement
@@ -176,4 +195,80 @@ pub(crate) fn page(
             .collect::<rusqlite::Result<_>>()?;
     }
     Ok((entries, more))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{store::Store, versioning::model::HistoryRequest};
+
+    #[test]
+    fn prepend_and_replace_preserve_cursor_order_and_hide_unreachable_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::create(root.path(), uuid::Uuid::now_v7()).unwrap();
+        store
+            .write(|tx| {
+                let commit = |oid: &str| Commit {
+                    oid: oid.to_owned(),
+                    seconds: 1,
+                    message: oid.to_owned(),
+                    items: vec!["page".to_owned()],
+                };
+                let projection = |head: &str, commits, order| Projection {
+                    head: Some(head.to_owned()),
+                    refs_digest: String::new(),
+                    commits,
+                    names: Vec::new(),
+                    order,
+                };
+                install(
+                    tx,
+                    &projection(
+                        "b",
+                        vec![commit("a"), commit("b")],
+                        Order::Replace(vec!["b".into(), "a".into()]),
+                    ),
+                )?;
+                install(
+                    tx,
+                    &projection("c", vec![commit("c")], Order::Prepend("c".into())),
+                )?;
+                let mut request = HistoryRequest {
+                    item_id: Some("page".into()),
+                    before: None,
+                    limit: Some(1),
+                };
+                let (first, more) = page(tx, Some("c"), &request)?;
+                assert_eq!(first[0].oid, "c");
+                assert!(more);
+                request.before = Some(first[0].oid.clone());
+                let (second, more) = page(tx, Some("c"), &request)?;
+                assert_eq!(second[0].oid, "b");
+                assert!(more);
+                install(
+                    tx,
+                    &projection(
+                        "d",
+                        vec![commit("d")],
+                        Order::Replace(vec!["d".into(), "a".into()]),
+                    ),
+                )?;
+                assert!(page(tx, Some("d"), &request).is_err());
+                request.before = None;
+                request.item_id = None;
+                request.limit = Some(10);
+                let (entries, more) = page(tx, Some("d"), &request)?;
+                assert_eq!(
+                    entries
+                        .iter()
+                        .map(|entry| entry.oid.as_str())
+                        .collect::<Vec<_>>(),
+                    ["d", "a"]
+                );
+                assert!(!more);
+                assert_eq!(unknown(tx, &["b".into(), "c".into()])?, [] as [&str; 0]);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

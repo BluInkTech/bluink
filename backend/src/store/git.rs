@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
 
-//! Durable portable mappings, exact checkpoint captures and ref acknowledgements.
-//! Git object construction happens after capture, outside the SQLite writer.
+//! Durable portable mappings, checkpoint captures and ref acknowledgements. A
+//! checkpoint reads its dirty sources inside one SQLite read snapshot and builds
+//! Git objects as it goes, outside the writer.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -15,29 +16,34 @@ use super::{Error, Result, item};
 
 pub(crate) const SCHEMA: &str = include_str!("git_schema.sql");
 pub(crate) mod history;
-pub(crate) mod inventory;
 
 #[cfg(test)]
 mod tests;
 
+/// The dirty path generations one checkpoint read, in one snapshot.
 #[derive(Clone, Debug)]
 pub(crate) struct Capture {
-    pub(crate) id: String,
     pub(crate) expected_head: Option<String>,
+    pub(crate) paths: Vec<(String, i64)>,
 }
 
 #[derive(Debug)]
 pub(crate) enum CapturedSource {
     Deleted,
     Json(Value),
-    Asset { oid: String, size: u64 },
+    /// An edge file's exact bytes.
+    Text(Vec<u8>),
+    Asset {
+        oid: String,
+        size: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Operation {
     pub(crate) id: String,
     /// Only checkpoints capture dirty paths; an accepted sync or restore has none.
-    pub(crate) capture_id: Option<String>,
+    pub(crate) captured: Option<Vec<(String, i64)>>,
     pub(crate) expected_head: Option<String>,
     pub(crate) candidate_head: String,
     pub(crate) references: BTreeMap<String, String>,
@@ -110,6 +116,9 @@ pub(crate) fn put_record(
     crate::versioning::checkpoints::validate_record_path(path)
         .map_err(|error| invalid(error.to_string()))?;
     ItemId::try_from(revision).map_err(invalid)?;
+    if path.starts_with("stats/") && !super::activity::install(transaction, path, value)? {
+        return Ok(());
+    }
     if path == "bluink.json" {
         let config =
             crate::domain::project::config::parse_project_config(&serde_json::to_vec(value)?)
@@ -150,6 +159,17 @@ pub(crate) fn put_asset(
     } else if owner.is_some() {
         return Err(invalid("Theme attachments cannot have an item owner."));
     }
+    record_asset(transaction, asset)?;
+    transaction.execute("INSERT INTO asset_path(path,owner_id,oid,generation) VALUES (?1,?2,?3,?4)
+        ON CONFLICT(path) DO UPDATE SET owner_id=excluded.owner_id,oid=excluded.oid,generation=excluded.generation",
+        params![path,owner,asset.oid(),generation])?;
+    mark_mapping(transaction, path, "asset", generation)
+}
+
+pub(super) fn record_asset(
+    transaction: &Transaction<'_>,
+    asset: &crate::versioning::checkpoints::VerifiedAsset,
+) -> Result<()> {
     let size = i64::try_from(asset.size())
         .map_err(|_| invalid("Attachment exceeds SQLite size range."))?;
     let previous: Option<i64> = transaction
@@ -167,13 +187,23 @@ pub(crate) fn put_asset(
         ON CONFLICT(oid) DO UPDATE SET local_available=1",
         params![asset.oid(), size],
     )?;
-    transaction.execute("INSERT INTO asset_path(path,owner_id,oid,generation) VALUES (?1,?2,?3,?4)
-        ON CONFLICT(path) DO UPDATE SET owner_id=excluded.owner_id,oid=excluded.oid,generation=excluded.generation",
-        params![path,owner,asset.oid(),generation])?;
-    mark_mapping(transaction, path, "asset", generation)
+    Ok(())
 }
 
-fn mark_mapping(
+/// Mark an edge file for the next checkpoint, which captures it from the
+/// relation rows of its bucket, or removes it when the bucket has none.
+pub(crate) fn mark_relation(
+    transaction: &Transaction<'_>,
+    path: &str,
+    generation: i64,
+) -> Result<()> {
+    if crate::domain::project::edge_files::parse_path(path).is_none() {
+        return Err(invalid("Not an edge file path."));
+    }
+    mark_mapping(transaction, path, "relation", generation)
+}
+
+pub(super) fn mark_mapping(
     transaction: &Transaction<'_>,
     path: &str,
     kind: &str,
@@ -185,14 +215,9 @@ fn mark_mapping(
     Ok(())
 }
 
-/// Freeze only small headers and immutable references; never assemble document bodies.
-pub(crate) fn capture(
-    transaction: &Transaction<'_>,
-    id: &str,
-    head: Option<&str>,
-    now_ms: i64,
-) -> Result<Capture> {
-    ItemId::try_from(id).map_err(invalid)?;
+/// List the dirty paths a checkpoint will read. Call in the read transaction
+/// that then reads each with `captured_source`, so they form one snapshot.
+pub(crate) fn capture(transaction: &Transaction<'_>, head: Option<&str>) -> Result<Capture> {
     if expected_head(transaction)?.as_deref() != head {
         return Err(invalid("Git head changed before capture."));
     }
@@ -203,82 +228,49 @@ pub(crate) fn capture(
             "Dirty item revision no longer matches canonical state.",
         ));
     }
-    let generation: i64 = transaction.query_row(
-        "SELECT generation FROM project_state WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?;
-    transaction.execute(
-        "INSERT INTO capture(id,expected_head,generation,created_ms) VALUES (?1,?2,?3,?4)",
-        params![id, head, generation, now_ms],
-    )?;
-    transaction.execute("INSERT INTO capture_item(capture_id,path,generation,operation,source_kind,item_id,revision_uuid,
-        record_json,object_oid)
-        SELECT ?1,d.path,d.generation,d.operation,d.source_kind,d.item_id,d.revision_uuid,p.canonical_json,a.oid
-        FROM dirty_path d
-        LEFT JOIN project_record p ON p.path=d.path AND d.source_kind='record' AND d.operation='upsert'
-        LEFT JOIN asset_path a ON a.path=d.path AND d.source_kind='asset' AND d.operation='upsert'",[id])?;
-    transaction.execute("INSERT INTO revision_pin(owner_kind,owner_id,item_id,revision_uuid)
-        SELECT 'git_capture',capture_id,item_id,revision_uuid FROM capture_item WHERE capture_id=?1 AND item_id IS NOT NULL",[id])?;
-    transaction.execute("INSERT INTO object_pin(owner_kind,owner_id,object_kind,object_id)
-        SELECT DISTINCT 'git_capture',capture_id,'lfs',object_oid FROM capture_item WHERE capture_id=?1 AND object_oid IS NOT NULL",[id])?;
+    let paths = transaction
+        .prepare_cached("SELECT path,generation FROM dirty_path ORDER BY path")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(Capture {
-        id: id.to_owned(),
         expected_head: head.map(str::to_owned),
+        paths,
     })
 }
 
-pub(crate) fn captured_paths(transaction: &Transaction<'_>, capture: &str) -> Result<Vec<String>> {
-    Ok(transaction
-        .prepare_cached("SELECT path FROM capture_item WHERE capture_id=?1 ORDER BY path")?
-        .query_map([capture], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Read one pinned source under a short read snapshot. The full book is never held
-/// under the writer or assembled in memory at once during object construction.
-pub(crate) fn captured_source(
-    transaction: &Transaction<'_>,
-    capture: &str,
-    path: &str,
-) -> Result<CapturedSource> {
-    let row = transaction.query_row(
-        "SELECT c.operation,c.source_kind,e.uuid,c.revision_uuid,c.record_json,c.object_oid
-        FROM capture_item c LEFT JOIN entity e ON e.id=c.item_id WHERE c.capture_id=?1 AND c.path=?2",
-        params![capture, path],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
-        },
+/// Read one dirty source as the capture's snapshot sees it.
+pub(crate) fn captured_source(transaction: &Transaction<'_>, path: &str) -> Result<CapturedSource> {
+    let (operation, kind, uuid): (String, String, Option<String>) = transaction.query_row(
+        "SELECT d.operation,d.source_kind,e.uuid FROM dirty_path d LEFT JOIN entity e ON e.id=d.item_id WHERE d.path=?1",
+        [path],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if row.0 == "delete" {
+    if operation == "delete" {
         return Ok(CapturedSource::Deleted);
     }
-    match row.1.as_str() {
-        // The capture's revision pin keeps this revision readable, current or superseded.
+    match kind.as_str() {
         "item" => {
-            let (Some(uuid), Some(revision)) = (row.2, row.3) else {
-                return Err(invalid("Capture revision missing."));
-            };
-            item::read_revision(transaction, &uuid, &revision)?
+            let uuid = uuid.ok_or_else(|| invalid("Captured item missing."))?;
+            item::read(transaction, &uuid, true)?
                 .map(CapturedSource::Json)
-                .ok_or_else(|| invalid("Captured revision is no longer retained."))
+                .ok_or_else(|| invalid("Captured item no longer exists."))
         }
-        "record" => Ok(CapturedSource::Json(serde_json::from_str(
-            &row.4.ok_or_else(|| invalid("Capture record missing."))?,
-        )?)),
+        "record" => {
+            let json: String = transaction.query_row(
+                "SELECT canonical_json FROM project_record WHERE path=?1",
+                [path],
+                |row| row.get(0),
+            )?;
+            Ok(CapturedSource::Json(serde_json::from_str(&json)?))
+        }
+        "relation" => Ok(super::edges::capture(transaction, path)?
+            .map_or(CapturedSource::Deleted, CapturedSource::Text)),
         "asset" => {
-            let oid = row.5.ok_or_else(|| invalid("Capture object missing."))?;
-            let size: i64 =
-                transaction.query_row("SELECT size FROM asset WHERE oid=?1", [&oid], |row| {
-                    row.get(0)
-                })?;
+            let (oid, size): (String, i64) = transaction.query_row(
+                "SELECT a.oid,a.size FROM asset_path p JOIN asset a ON a.oid=p.oid WHERE p.path=?1",
+                [path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             Ok(CapturedSource::Asset {
                 oid,
                 size: u64::try_from(size).map_err(|_| invalid("Invalid object size."))?,
@@ -290,7 +282,7 @@ pub(crate) fn captured_source(
 
 fn insert_operation(
     transaction: &Transaction<'_>,
-    capture: Option<&str>,
+    captured: Option<&[(String, i64)]>,
     expected: Option<&str>,
     candidate: &str,
     references: &BTreeMap<String, String>,
@@ -300,11 +292,11 @@ fn insert_operation(
     }
     let id = uuid::Uuid::now_v7().to_string();
     transaction.execute(
-        "INSERT INTO git_operation(id,capture_id,expected_head,candidate_head,recovery_json)
+        "INSERT INTO git_operation(id,captured_json,expected_head,candidate_head,recovery_json)
          VALUES (?1,?2,?3,?4,?5)",
         params![
             id,
-            capture,
+            captured.map(serde_json::to_string).transpose()?,
             expected,
             candidate,
             serde_json::to_string(references)?
@@ -315,7 +307,7 @@ fn insert_operation(
     }
     Ok(Operation {
         id,
-        capture_id: capture.map(str::to_owned),
+        captured: captured.map(<[_]>::to_vec),
         expected_head: expected.map(str::to_owned),
         candidate_head: candidate.to_owned(),
         references: references.clone(),
@@ -329,7 +321,7 @@ pub(crate) fn prepare_checkpoint(
 ) -> Result<Operation> {
     insert_operation(
         transaction,
-        Some(&capture.id),
+        Some(&capture.paths),
         capture.expected_head.as_deref(),
         candidate,
         &BTreeMap::new(),
@@ -365,14 +357,17 @@ pub(crate) fn prepare_transition(
 
 pub(crate) fn pending_operations(transaction: &Transaction<'_>) -> Result<Vec<Operation>> {
     let mut statement = transaction.prepare_cached(
-        "SELECT id,capture_id,expected_head,candidate_head,recovery_json FROM git_operation ORDER BY id",
+        "SELECT id,captured_json,expected_head,candidate_head,recovery_json FROM git_operation ORDER BY id",
     )?;
     let mut rows = statement.query([])?;
     let mut operations = Vec::new();
     while let Some(row) = rows.next()? {
         operations.push(Operation {
             id: row.get(0)?,
-            capture_id: row.get(1)?,
+            captured: row
+                .get::<_, Option<String>>(1)?
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?,
             expected_head: row.get(2)?,
             candidate_head: row.get(3)?,
             references: serde_json::from_str(&row.get::<_, String>(4)?)?,
@@ -381,19 +376,8 @@ pub(crate) fn pending_operations(transaction: &Transaction<'_>) -> Result<Vec<Op
     Ok(operations)
 }
 
-/// Under the history lease, an unprepared checkpoint capture belongs to an
-/// interrupted builder. No ref can reference it, and the dirty paths still exist.
-pub(crate) fn discard_unprepared_captures(transaction: &Transaction<'_>) -> Result<()> {
-    for table in ["revision_pin", "object_pin"] {
-        transaction.execute(&format!("DELETE FROM {table} WHERE owner_kind='git_capture' AND owner_id IN (
-            SELECT c.id FROM capture c WHERE c.kind='checkpoint' AND NOT EXISTS(SELECT 1 FROM git_operation o WHERE o.capture_id=c.id))"), [])?;
-    }
-    transaction.execute("DELETE FROM capture WHERE kind='checkpoint' AND NOT EXISTS(SELECT 1 FROM git_operation o WHERE o.capture_id=capture.id)", [])?;
-    Ok(())
-}
-
 /// Run only after observing candidate at the Git ref. Newer saves survive because
-/// acknowledgement deletes only the path generations frozen in this capture.
+/// acknowledgement deletes only the path generations this checkpoint read.
 /// Completed bookkeeping has no reader, so it is pruned with its pins.
 pub(crate) fn acknowledge(
     transaction: &Transaction<'_>,
@@ -413,17 +397,11 @@ pub(crate) fn acknowledge(
         "UPDATE git_state SET expected_head=?1 WHERE singleton=1",
         [observed_head],
     )?;
-    if let Some(capture) = &operation.capture_id {
-        transaction.execute(
-            "DELETE FROM dirty_path WHERE EXISTS(SELECT 1 FROM capture_item c
-            WHERE c.capture_id=?1 AND c.path=dirty_path.path AND c.generation=dirty_path.generation)",
-            [capture],
-        )?;
-        for table in ["revision_pin", "object_pin"] {
-            transaction.execute(
-                &format!("DELETE FROM {table} WHERE owner_kind='git_capture' AND owner_id=?1"),
-                [capture],
-            )?;
+    if let Some(captured) = &operation.captured {
+        let mut clear =
+            transaction.prepare_cached("DELETE FROM dirty_path WHERE path=?1 AND generation=?2")?;
+        for (path, generation) in captured {
+            clear.execute(params![path, generation])?;
         }
     }
     transaction.execute(
@@ -431,9 +409,5 @@ pub(crate) fn acknowledge(
         [&operation.id],
     )?;
     transaction.execute("DELETE FROM git_operation WHERE id=?1", [&operation.id])?;
-    if let Some(capture) = &operation.capture_id {
-        // Captured members cascade with their header.
-        transaction.execute("DELETE FROM capture WHERE id=?1", [capture])?;
-    }
     Ok(())
 }

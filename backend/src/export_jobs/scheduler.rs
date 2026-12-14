@@ -50,13 +50,8 @@ impl Lane {
     fn run(&self) {
         loop {
             match self.next() {
-                Ok(Some(entry)) => {
-                    // Rendering happens outside the queue lock. Its panic must
-                    // not poison admission or permanently remove worker capacity.
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(entry.work)).is_err() {
-                        tracing::error!(target: "bluink.export", "Export worker recovered from a panic");
-                    }
-                }
+                // Rendering happens outside the queue lock.
+                Ok(Some(entry)) => (entry.work)(),
                 Ok(None) => return,
                 Err(error) => {
                     self.stop();
@@ -241,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn lanes_enforce_capacity_remove_queued_work_and_recover_after_panics() {
+    fn lanes_enforce_capacity_and_remove_queued_work() {
         let scheduler = Scheduler::new().unwrap();
         let (started, events) = mpsc::channel();
         let mut releases = Vec::new();
@@ -291,21 +286,5 @@ mod tests {
             "web-next"
         );
         releases.remove(0).send(()).unwrap();
-        scheduler
-            .enqueue(true, "panic".to_owned(), || {
-                || panic!("injected renderer panic")
-            })
-            .unwrap();
-        scheduler
-            .enqueue(true, "after-panic".to_owned(), || {
-                move || {
-                    started.send("after-panic").unwrap();
-                }
-            })
-            .unwrap();
-        assert_eq!(
-            events.recv_timeout(Duration::from_secs(5)).unwrap(),
-            "after-panic"
-        );
     }
 }

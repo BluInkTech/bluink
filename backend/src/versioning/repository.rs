@@ -6,9 +6,12 @@ use crate::domain::publication::theme;
 use git2::{Oid, Repository, Tree};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod benchmark;
+
 pub(super) const BRANCH: &str = "refs/heads/main";
 pub(super) const IGNORE: &[u8] = b"/.cache/\n";
-pub(super) const ATTRIBUTES: &[u8] = b"* text=auto eol=lf\nassets/** filter=lfs diff=lfs merge=lfs -text\nthemes/** filter=lfs diff=lfs merge=lfs -text\nthemes/**/*.json -filter diff merge text eol=lf\nthemes/**/*.html -filter diff merge text eol=lf\nthemes/**/*.css -filter diff merge text eol=lf\nthemes/**/*.js -filter diff merge text eol=lf\nthemes/**/*.typ -filter diff merge text eol=lf\nthemes/**/*.svg -filter diff merge text eol=lf\nthemes/**/*.txt -filter diff merge text eol=lf\nthemes/**/*.md -filter diff merge text eol=lf\nthemes/**/*.j2 -filter diff merge text eol=lf\nthemes/**/*.jinja -filter diff merge text eol=lf\nthemes/**/*.minijinja -filter diff merge text eol=lf\n";
+pub(super) const ATTRIBUTES: &[u8] = b"* text=auto eol=lf\nassets/** -text\ndecision-assets/** -text\nthemes/** -text\nthemes/**/*.json text eol=lf\nthemes/**/*.html text eol=lf\nthemes/**/*.css text eol=lf\nthemes/**/*.js text eol=lf\nthemes/**/*.typ text eol=lf\nthemes/**/*.svg text eol=lf\nthemes/**/*.txt text eol=lf\nthemes/**/*.md text eol=lf\nthemes/**/*.j2 text eol=lf\nthemes/**/*.jinja text eol=lf\nthemes/**/*.minijinja text eol=lf\n";
 
 pub(super) fn head(repo: &Repository) -> Result<Option<Oid>> {
     match repo.refname_to_id(BRANCH) {
@@ -35,9 +38,9 @@ pub(super) fn publish_ref(repo: &Repository, previous: Option<Oid>, next: Oid) -
 }
 
 pub(super) fn timestamp(commit: &git2::Commit<'_>) -> Result<String> {
-    Ok(chrono::DateTime::from_timestamp(commit.time().seconds(), 0)
-        .ok_or_else(|| failure("Invalid checkpoint timestamp"))?
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    jiff::Timestamp::from_second(commit.time().seconds())
+        .map(crate::time::format_seconds)
+        .map_err(|_| failure("Invalid checkpoint timestamp"))
 }
 
 #[derive(Default)]
@@ -178,6 +181,17 @@ pub(super) fn tracked(path: &str) -> Option<Kind> {
         ["items", bucket, filename] => {
             let id = ItemId::try_from(filename.strip_suffix(".json")?).ok()?;
             (id.bucket() == *bucket).then_some(Kind::Json)
+        }
+        ["relations", ..] => crate::domain::project::edge_files::parse_path(path)
+            .is_some()
+            .then_some(Kind::Text),
+        ["stats", ..] => {
+            crate::domain::project::activity::is_stats_path(path).then_some(Kind::Json)
+        }
+        ["decision-assets", oid]
+            if git2::Oid::from_str(oid).is_ok_and(|id| id.to_string() == *oid) =>
+        {
+            Some(Kind::Binary)
         }
         ["assets", bucket, id, filename] => {
             let id = ItemId::try_from(*id).ok()?;

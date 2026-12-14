@@ -33,6 +33,14 @@ pub(crate) fn read_project_item(root: &Path, id: &str) -> crate::store::Result<O
         .and_then(|store| store.read(|tx| crate::store::item::read(tx, id, true)))
 }
 
+/// `read_project_item` with the item's tags beside it, as readers see them.
+pub(crate) fn read_tagged_item(root: &Path, id: &str) -> crate::store::Result<Option<Value>> {
+    ItemId::try_from(id)
+        .map_err(|message| crate::store::Error::Internal(anyhow::Error::msg(message)))?;
+    crate::store::Store::shared(root)
+        .and_then(|store| store.read(|tx| crate::store::edges::read_with_tags(tx, id, true)))
+}
+
 #[cfg(test)]
 pub(crate) fn read_named(root: &Path, kind: &str, key: &str) -> Result<Option<Value>, String> {
     read_project_item(root, &crate::domain::project::named_items::id(kind, key))

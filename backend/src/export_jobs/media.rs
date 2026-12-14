@@ -74,7 +74,7 @@ impl Asset {
         if let Ok(format) = image::guess_format(&bytes) {
             let (width, height) = ImageReader::with_format(Cursor::new(&bytes), format)
                 .into_dimensions()
-                .map_err(|error| format!("Invalid Publication image dimensions: {error}"))?;
+                .map_err(|error| format!("Invalid publication image dimensions: {error}"))?;
             dimensions(width, height)?;
             let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
             let mut limits = image::Limits::default();
@@ -82,7 +82,7 @@ impl Asset {
             reader.limits(limits);
             let decoded = reader
                 .decode()
-                .map_err(|error| format!("Cannot decode Publication image: {error}"))?;
+                .map_err(|error| format!("Cannot decode publication image: {error}"))?;
             let (extension, kind, bytes) = match format {
                 ImageFormat::Png => ("png", "image/png", bytes),
                 ImageFormat::Jpeg => ("jpg", "image/jpeg", bytes),
@@ -93,7 +93,7 @@ impl Asset {
                         .map_err(|error| error.to_string())?;
                     ("png", "image/png", png.into_inner())
                 }
-                _ => return Err("Unsupported Publication image format".into()),
+                _ => return Err("Unsupported publication image format".into()),
             };
             Ok(Self {
                 width: f64::from(width) * 0.75,
@@ -115,7 +115,7 @@ impl Asset {
                 return Err("SVG text requires the packaged offline font folder".into());
             }
             let tree = resvg::usvg::Tree::from_data(&bytes, &options)
-                .map_err(|error| format!("Cannot decode Publication SVG: {error}"))?;
+                .map_err(|error| format!("Cannot decode publication SVG: {error}"))?;
             let size = tree.size();
             let scale = 3.125_f32.min(4096.0 / size.width().max(size.height()));
             let width = format!("{:.0}", (size.width() * scale).ceil())
@@ -126,7 +126,7 @@ impl Asset {
                 .map_err(|error| error.to_string())?;
             dimensions(width, height)?;
             let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-                .ok_or("Cannot allocate Publication SVG fallback")?;
+                .ok_or("Cannot allocate publication SVG fallback")?;
             resvg::render(
                 &tree,
                 resvg::tiny_skia::Transform::from_scale(scale, scale),

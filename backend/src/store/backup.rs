@@ -2,18 +2,18 @@
 // Copyright (c) 2023–2026 BluInk
 
 //! Independent full backups. A manifest is published only after the closed
-//! database and all required Git/LFS objects have been copied and verified.
+//! database and all required Git objects and live attachments have been copied and verified.
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::Path,
 };
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{DATABASE_NAME, Error, Result, Store, location, maintenance, snapshot};
+use super::{DATABASE_NAME, Error, Result, Store, location, maintenance, migrations, snapshot};
 use crate::versioning::checkpoints::{self, HistoryCopy};
 
 const MANIFEST: &str = "backup.json";
@@ -38,8 +38,6 @@ pub(crate) fn create(store: &Store, destination: &Path) -> Result<Backup> {
     fs::create_dir(destination)?;
     let pin = maintenance::protect(store, "backup", destination)?;
     let result = (|| {
-        checkpoints::cover_backup(source, store)
-            .map_err(|error| Error::Invalid(error.to_string()))?;
         let pending = destination.join(PENDING);
         let snapshot = snapshot::create(store, &pin.id, &pending)?;
         let connection = Connection::open_with_flags(&pending, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -70,6 +68,7 @@ pub(crate) fn restore(source: &Path, destination: &Path) -> Result<Backup> {
     if backup.version != 1 {
         return Err(Error::Invalid("Unsupported backup format.".to_owned()));
     }
+    let steps = migrations::restore_steps(backup.snapshot.schema_version)?;
     let database = source.join(DATABASE_NAME);
     if digest(&database)? != backup.database_sha256 {
         return Err(Error::Invalid(
@@ -81,19 +80,21 @@ pub(crate) fn restore(source: &Path, destination: &Path) -> Result<Backup> {
     let pending = destination.join(PENDING);
     copy_new(&database, &pending)?;
     let mut connection = Connection::open_with_flags(&pending, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    if snapshot::verify(&connection, &backup.snapshot.maintenance_pin)? != backup.snapshot {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let verified = snapshot::verify_schema(
+        &transaction,
+        &backup.snapshot.maintenance_pin,
+        backup.snapshot.schema_version,
+    )?;
+    if verified != backup.snapshot {
         return Err(Error::Invalid(
             "Backup database does not match its manifest.".to_owned(),
         ));
     }
-    let history = checkpoints::copy_pinned_history(source, &destination, &connection)
+    checkpoints::copy_pinned_history(source, &destination, &transaction)
         .map_err(|error| Error::Invalid(error.to_string()))?;
-    if history.unavailable_history != backup.history.unavailable_history {
-        return Err(Error::Invalid(
-            "Backup historical attachment inventory changed.".to_owned(),
-        ));
-    }
-    snapshot::prepare_restore(&mut connection, &backup.snapshot)?;
+    snapshot::prepare_restore(&transaction, &verified, steps)?;
+    transaction.commit()?;
     drop(connection);
     OpenOptions::new()
         .read(true)

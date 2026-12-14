@@ -6,6 +6,7 @@ use crate::domain::project::identity::is_item_id;
 use serde::{Deserialize, Deserializer, de::Error};
 const INVALID_SOURCE: &str = "Choose a saved source and output type.";
 const INVALID_PAGE_SETTINGS: &str = "Choose valid page export settings.";
+const UNSAVED_DRAFT: &str = "Save the publication, then generate it.";
 #[derive(Debug)]
 pub(crate) enum SourceKind {
     Publication,
@@ -27,6 +28,9 @@ pub(crate) struct ExportRequest {
     pub(crate) format: PublicationFormat,
     pub(crate) start: bool,
     pub(crate) page: Option<PageSettings>,
+    /// A publication's unsaved content, to check what the writer sees. A
+    /// draft is only checked: generating makes what is saved.
+    pub(crate) draft: Option<serde_json::Value>,
 }
 /// Dispatch by the nested source discriminator without losing field-specific errors.
 #[derive(Debug)]
@@ -98,7 +102,19 @@ pub(crate) enum LinkedSource {
     #[serde(rename = "linked-pages")]
     Source { id: String, depth: LinkDepth },
 }
-source!(PublicationSource, "publication");
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) enum PublicationSource {
+    #[serde(rename = "publication")]
+    Source {
+        id: String,
+        /// Its unsaved content, checked in place of the saved one.
+        #[serde(default)]
+        #[cfg_attr(test, ts(as = "Option<super::PublicationContent>", optional))]
+        draft: Option<serde_json::Value>,
+    },
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -120,9 +136,14 @@ pub(crate) enum LinkedFormat {
 impl TryFrom<ExportInput> for ExportRequest {
     type Error = &'static str;
     fn try_from(input: ExportInput) -> Result<Self, Self::Error> {
+        let mut draft = None;
         let (source, id, format, start, page) = match input {
             ExportInput::Publication(request) => {
-                let PublicationSource::Source { id } = request.source;
+                let PublicationSource::Source { id, draft: unsaved } = request.source;
+                if unsaved.is_some() && request.start {
+                    return Err(UNSAVED_DRAFT);
+                }
+                draft = unsaved;
                 (
                     SourceKind::Publication,
                     id,
@@ -188,6 +209,7 @@ impl TryFrom<ExportInput> for ExportRequest {
             format,
             start,
             page,
+            draft,
         })
     }
 }

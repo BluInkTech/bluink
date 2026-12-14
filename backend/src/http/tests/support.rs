@@ -27,7 +27,7 @@ impl Fixture {
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut options = ApplicationOptions {
-            workspace_template_path: concat!(
+            starter_path: concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/resources/workspace-starter.json"
             )
@@ -54,7 +54,11 @@ impl Fixture {
             .build()
             .unwrap();
         runtime.block_on(app.initialize(background_sync)).unwrap();
-        let router = router(&app.inner, Arc::new(Semaphore::new(BLOCKING_CAPACITY)));
+        let router = router(
+            &app.inner,
+            Arc::new(Semaphore::new(BLOCKING_CAPACITY)),
+            tokio::sync::watch::channel(false).1,
+        );
         Self {
             root,
             app,
@@ -111,6 +115,13 @@ impl Fixture {
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         serde_json::from_slice(&bytes).unwrap()
     }
+    /// Creates a tag named `name` and returns its ID.
+    pub(crate) fn tag(&self, name: &str) -> String {
+        self.call("create_tag", serde_json::json!({ "name": name }))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
     #[expect(
         clippy::needless_pass_by_value,
         reason = "Test requests own fixture values just like decoded production requests."
@@ -142,7 +153,11 @@ impl Fixture {
         self.runtime
             .block_on(self.app.initialize(background_sync))
             .unwrap();
-        self.router = router(&self.app.inner, Arc::new(Semaphore::new(BLOCKING_CAPACITY)));
+        self.router = router(
+            &self.app.inner,
+            Arc::new(Semaphore::new(BLOCKING_CAPACITY)),
+            tokio::sync::watch::channel(false).1,
+        );
     }
 
     pub(crate) fn asset_directory(&self, id: &Value) -> std::path::PathBuf {

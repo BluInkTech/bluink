@@ -9,10 +9,12 @@ pub(crate) fn validate_content(content: &Value) -> Result<(), String> {
     let object = content
         .as_object()
         .ok_or("Task content must be an object.")?;
-    if !object
-        .keys()
-        .all(|key| matches!(key.as_str(), "noteId" | "text" | "completedAt"))
-    {
+    if !object.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "noteId" | "text" | "completedAt" | "notes" | "checklist"
+        )
+    }) {
         return Err("Task content contains an unsupported field.".to_owned());
     }
     if !content["noteId"]
@@ -22,6 +24,17 @@ pub(crate) fn validate_content(content: &Value) -> Result<(), String> {
         return Err("A task needs its owning note ID.".to_owned());
     }
     task_text(content.get("text"))?;
+    // Stored notes and checklists are never empty: an empty one is removed instead.
+    if let Some(notes) = content.get("notes")
+        && task_notes(notes)?.is_none()
+    {
+        return Err("A task's note must not be empty.".to_owned());
+    }
+    if let Some(checklist) = content.get("checklist")
+        && task_checklist(checklist)?.is_none()
+    {
+        return Err("A task's checklist must not be empty.".to_owned());
+    }
     if content
         .get("completedAt")
         .is_some_and(|value| !value.as_str().is_some_and(is_canonical_instant))
@@ -65,6 +78,16 @@ pub(crate) fn change_task(
     let task_id = change["taskId"]
         .as_str()
         .ok_or("Choose a task in this note.")?;
+    if kind == "restore" {
+        // The write checks its page is still active, as for any active task.
+        if previous["meta"]["type"] != "task"
+            || previous["content"]["noteId"] != note_id
+            || previous["meta"]["state"] != "archived"
+        {
+            return Err(expected("That task is no longer deleted from this note."));
+        }
+        return Ok(json!({"id":task_id,"meta":{"state":"active"},"content":previous["content"]}));
+    }
     if previous["meta"]["type"] != "task"
         || previous["content"]["noteId"] != note_id
         || previous["meta"]["state"] != "active"
@@ -78,6 +101,21 @@ pub(crate) fn change_task(
             let text = task_text(change.get("text"))?;
             content["text"] = json!(text);
             meta["title"] = json!(text);
+            let fields = content
+                .as_object_mut()
+                .ok_or_else(|| expected("Invalid task content."))?;
+            if let Some(notes) = change.get("notes") {
+                match task_notes(notes)? {
+                    Some(notes) => fields.insert("notes".to_owned(), json!(notes)),
+                    None => fields.remove("notes"),
+                };
+            }
+            if let Some(checklist) = change.get("checklist") {
+                match task_checklist(checklist)? {
+                    Some(checklist) => fields.insert("checklist".to_owned(), checklist),
+                    None => fields.remove("checklist"),
+                };
+            }
         }
         "complete" => {
             if content.get("completedAt").is_none() {
@@ -116,6 +154,62 @@ fn task_text(value: Option<&Value>) -> Result<String, String> {
     }
     Ok(text.to_owned())
 }
+/// A task's note: plain text of at most 4,000 characters; `None` once empty.
+fn task_notes(value: &Value) -> Result<Option<String>, String> {
+    let notes = value
+        .as_str()
+        .ok_or_else(|| expected("A task's note is plain text."))?
+        .trim();
+    if notes.encode_utf16().count() > 4000 {
+        return Err(expected("Keep a task's note to at most 4,000 characters."));
+    }
+    Ok((!notes.is_empty()).then(|| notes.to_owned()))
+}
+
+/// A task's checklist: at most 50 steps, each with its own id, text and whether
+/// it is done; `None` once empty.
+fn task_checklist(value: &Value) -> Result<Option<Value>, String> {
+    let steps = value
+        .as_array()
+        .ok_or_else(|| expected("A task's checklist is a list of steps."))?;
+    if steps.len() > 50 {
+        return Err(expected("A task's checklist holds at most 50 steps."));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut checked = Vec::with_capacity(steps.len());
+    for step in steps {
+        let object = step
+            .as_object()
+            .filter(|object| {
+                object
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "id" | "text" | "done"))
+            })
+            .ok_or_else(|| expected("Each checklist step has only an id, text and done."))?;
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+            .ok_or_else(|| expected("Each checklist step needs its own id."))?;
+        if !ids.insert(id) {
+            return Err(expected("Each checklist step needs its own id."));
+        }
+        let text = task_text(object.get("text"))
+            .map_err(|_| expected("Enter checklist steps of at most 240 characters."))?;
+        let done = object
+            .get("done")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| expected("Each checklist step is done or not."))?;
+        checked.push(json!({"id":id,"text":text,"done":done}));
+    }
+    Ok((!checked.is_empty()).then_some(Value::Array(checked)))
+}
 fn expected(message: &str) -> String {
     message.to_owned()
 }
@@ -150,6 +244,32 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_task_is_restored_only_once_and_only_to_its_page() {
+        let note_id = "11111111-1111-7111-8111-111111111111";
+        let task_id = "22222222-2222-7222-8222-222222222222";
+        let active = json!({"id":task_id,"meta":{"type":"task","state":"active"},
+            "content":{"noteId":note_id,"text":"Review"}});
+        let at = "2026-11-05T12:00:00.000Z";
+        let deleted = change_task(
+            note_id,
+            &json!({"kind":"delete","taskId":task_id}),
+            &active,
+            at,
+        )
+        .unwrap();
+        assert_eq!(deleted["meta"]["state"], "archived");
+        let mut archived = active.clone();
+        archived["meta"]["state"] = json!("archived");
+        let restore = json!({"kind":"restore","taskId":task_id});
+        let restored = change_task(note_id, &restore, &archived, at).unwrap();
+        assert_eq!(restored["meta"]["state"], "active");
+        assert_eq!(restored["content"], active["content"]);
+        assert!(change_task(note_id, &restore, &active, at).is_err());
+        let other = "33333333-3333-7333-8333-333333333333";
+        assert!(change_task(other, &restore, &archived, at).is_err());
+    }
+
+    #[test]
     fn canonical_task_validation_rejects_invalid_owners_and_payloads() {
         let owner = "11111111-1111-7111-8111-111111111111";
         assert!(validate_content(&json!({"noteId":owner,"text":"Review"})).is_ok());
@@ -158,6 +278,81 @@ mod tests {
             json!({"noteId":owner,"text":" "}),
             json!({"noteId":owner,"text":"Review","completedAt":"yesterday"}),
             json!({"noteId":owner,"text":"Review","anchor":"paragraph"}),
+        ] {
+            assert!(validate_content(&content).is_err());
+        }
+    }
+
+    #[test]
+    fn an_edit_sets_and_clears_a_task_note_and_checklist() {
+        let note_id = "11111111-1111-7111-8111-111111111111";
+        let task_id = "22222222-2222-7222-8222-222222222222";
+        let previous = json!({"id":task_id,"meta":{"type":"task","state":"active"},
+            "content":{"noteId":note_id,"text":"Send the draft"}});
+        let at = "2026-11-24T12:00:00.000Z";
+        let edited = change_task(
+            note_id,
+            &json!({"kind":"edit","taskId":task_id,"text":"Send the draft","notes":"  Middle chapters only.  ",
+                "checklist":[{"id":"a","text":" Export ","done":true},{"id":"b","text":"Email Ana","done":false}]}),
+            &previous,
+            at,
+        )
+        .unwrap();
+        let content = &edited["content"];
+        assert_eq!(content["notes"], "Middle chapters only.");
+        assert_eq!(
+            content["checklist"],
+            json!([{"id":"a","text":"Export","done":true},{"id":"b","text":"Email Ana","done":false}])
+        );
+        assert!(validate_content(content).is_ok());
+
+        // An edit without them keeps them; an empty note or checklist removes it.
+        let mut kept = previous.clone();
+        kept["content"] = content.clone();
+        let renamed = change_task(
+            note_id,
+            &json!({"kind":"edit","taskId":task_id,"text":"Send it"}),
+            &kept,
+            at,
+        )
+        .unwrap();
+        assert_eq!(renamed["content"]["notes"], "Middle chapters only.");
+        let cleared = change_task(
+            note_id,
+            &json!({"kind":"edit","taskId":task_id,"text":"Send it","notes":" ","checklist":[]}),
+            &kept,
+            at,
+        )
+        .unwrap();
+        assert!(cleared["content"].get("notes").is_none());
+        assert!(cleared["content"].get("checklist").is_none());
+
+        for checklist in [
+            json!([{"id":"a","text":"One","done":false},{"id":"a","text":"Two","done":false}]),
+            json!([{"id":"a","text":" ","done":false}]),
+            json!([{"id":"a","text":"One"}]),
+            json!([{"id":"a b","text":"One","done":false}]),
+            json!([{"id":"a","text":"One","done":false,"due":"today"}]),
+            json!(
+                (0..51)
+                    .map(|n| json!({"id":format!("s{n}"),"text":"Step","done":false}))
+                    .collect::<Vec<_>>()
+            ),
+        ] {
+            let change =
+                json!({"kind":"edit","taskId":task_id,"text":"Send","checklist":checklist});
+            assert!(
+                change_task(note_id, &change, &previous, at).is_err(),
+                "{checklist}"
+            );
+        }
+        let long = "x".repeat(4001);
+        let change = json!({"kind":"edit","taskId":task_id,"text":"Send","notes":long});
+        assert!(change_task(note_id, &change, &previous, at).is_err());
+        // Stored content never holds an empty note or checklist.
+        for content in [
+            json!({"noteId":note_id,"text":"Send","notes":""}),
+            json!({"noteId":note_id,"text":"Send","checklist":[]}),
         ] {
             assert!(validate_content(&content).is_err());
         }

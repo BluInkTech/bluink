@@ -53,8 +53,9 @@ pub(super) fn page_request(id: &Value, format: &str, theme: &str) -> Value {
 }
 
 fn pages(f: &Fixture) -> (Value, Value) {
-    let chapter=f.call("create_item",json!({"meta":{"type":"page","title":"Chapter","lang":"en"},"tags":["fiction"],"content":page_content("Chapter body.")}));
-    let home=f.call("create_item",json!({"meta":{"type":"page","title":"Home","lang":"en"},"tags":["fiction"],"content":{"document": {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Welcome home. "},{"type":"text","text":"Chapter","marks":[{"type":"link","attrs":{"href":format!("/?note={}",chapter["id"].as_str().unwrap())}}]}]}]}}}));
+    let fiction = f.tag("Fiction");
+    let chapter=f.call("create_item",json!({"meta":{"type":"page","title":"Chapter","lang":"en"},"tags":[fiction],"content":page_content("Chapter body.")}));
+    let home=f.call("create_item",json!({"meta":{"type":"page","title":"Home","lang":"en"},"tags":[fiction],"content":{"document": {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Welcome home. "},{"type":"text","text":"Chapter","marks":[{"type":"link","attrs":{"href":format!("/?note={}",chapter["id"].as_str().unwrap())}}]}]}]}}}));
     (home, chapter)
 }
 
@@ -401,7 +402,7 @@ fn preview_request(url: &str, path: &str, method: &str) -> Vec<u8> {
 fn publications_and_linked_sites_share_jobs_zip_bundles_and_confined_preview_servers() {
     let f = fixture();
     let (home, chapter) = pages(&f);
-    let publication=f.call("create_item",json!({"meta":{"type":"publication","title":"Fiction book"},"content":{"kind":"publication","selectedOutput":"html","rootPageId":home["id"],"outline":[{"kind":"collection","id":"00000000-0000-7000-8000-000000000603","title":"Fiction","query":criteria([tag("fiction")])}],"selectionRules":[],"themeId":"classic","targets":{"pdf":{"profile":"default","outsideLinks":"error"},"html":{"outsideLinks":"error"},"docx":{"outsideLinks":"error"},"epub":{"outsideLinks":"error"},"site":{"layout":"documentation","outsideLinks":"error"}}}}));
+    let publication=f.call("create_item",json!({"meta":{"type":"publication","title":"Fiction book"},"content":{"kind":"publication","selectedOutput":"html","rootPageId":home["id"],"outline":[{"kind":"collection","id":"00000000-0000-7000-8000-000000000603","title":"Fiction","query":criteria([tag(home["tags"][0].as_str().unwrap())])}],"selectionRules":[],"themeId":"classic","targets":{"pdf":{"profile":"default","outsideLinks":"error"},"html":{"outsideLinks":"error"},"docx":{"outsideLinks":"error"},"epub":{"outsideLinks":"error"},"site":{"layout":"documentation","outsideLinks":"error"}}}}));
 
     let html=f.call("create_export",json!({"source":{"kind":"publication","id":publication["id"]},"format":"html","start":true}));
     let generated = settled(&f, &html);

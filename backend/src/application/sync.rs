@@ -6,51 +6,12 @@ use super::{
     error::{Result, internal_error, invalid_request},
 };
 use crate::versioning::sync::model::*;
-use crate::versioning::{
-    sync::auth::*,
-    transport::{self, model::*},
-};
 
 #[expect(
     clippy::needless_pass_by_value,
     reason = "RPC dispatch consumes decoded requests."
 )]
 impl Application {
-    pub(crate) fn generate_sync_key(&self, request: GenerateSyncKey) -> Result<GeneratedKey> {
-        let _operation = self.begin_operation()?;
-        self.history
-            .generate_sync_key(&request)
-            .map_err(invalid_request)
-    }
-    pub(crate) fn read_history_download(&self, _: EmptyRequest) -> Result<HistoryDownload> {
-        let _operation = self.begin_operation()?;
-        self.history.history_download().map_err(invalid_request)
-    }
-    pub(crate) fn read_sync_auth(&self, request: SyncOrigin) -> Result<AuthStatus> {
-        let _operation = self.begin_operation()?;
-        self.history
-            .read_sync_auth(&request.origin)
-            .map_err(invalid_request)
-    }
-    pub(crate) fn configure_sync_auth(&self, request: ConfigureSyncAuth) -> Result<AuthStatus> {
-        let _operation = self.begin_operation()?;
-        self.history
-            .configure_sync_auth(request)
-            .map_err(invalid_request)
-    }
-    pub(crate) fn inspect_sync_host(&self, request: SyncOrigin) -> Result<HostIdentity> {
-        let _operation = self.begin_operation()?;
-        transport::inspect_host(
-            &transport::Remote::parse(&request.origin).map_err(invalid_request)?,
-        )
-        .map_err(invalid_request)
-    }
-    pub(crate) fn trust_sync_host(&self, request: TrustSyncHost) -> Result<AuthStatus> {
-        let _operation = self.begin_operation()?;
-        self.history
-            .trust_sync_host(&request)
-            .map_err(invalid_request)
-    }
     pub(crate) fn read_sync_status(&self, _: EmptyRequest) -> Result<SyncStatus> {
         let _operation = self.begin_operation()?;
         self.with_decision_count(self.history.sync_status().map_err(internal_error)?)
@@ -67,21 +28,13 @@ impl Application {
                 .map_err(invalid_request)?,
         )
     }
-    pub(crate) fn download_history_assets(&self, _: EmptyRequest) -> Result<SyncStatus> {
-        let _operation = self.begin_operation()?;
-        self.with_decision_count(
-            self.history
-                .download_history_assets()
-                .map_err(invalid_request)?,
-        )
-    }
-    pub(crate) fn clone_project(&self, request: CloneProject) -> Result<ClonedProject> {
-        let _operation = self.begin_operation()?;
-        self.history
-            .clone_project(&request)
-            .map_err(invalid_request)
-    }
     pub(crate) fn sync_project(&self, _: EmptyRequest) -> Result<SyncStatus> {
+        self.run_sync()
+    }
+    pub(super) fn sync_automatically(&self) -> Result<SyncStatus> {
+        self.run_sync()
+    }
+    fn run_sync(&self) -> Result<SyncStatus> {
         let _sync = self
             .history
             .sync_serial

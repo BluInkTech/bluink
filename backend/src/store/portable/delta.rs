@@ -8,14 +8,19 @@ use rusqlite::{OptionalExtension, Transaction};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::domain::project::edge_files;
 use crate::store::changes::ChangeDomain;
-use crate::store::{Error, Result, git, mutations, project};
+use crate::store::{Error, Result, edges, git, mutations, project};
 use crate::versioning::checkpoints::{self, VerifiedAsset};
+
+/// One edge file's incoming edges; `None` when the file was removed.
+pub(crate) type EdgeFile = (String, Option<BTreeSet<edge_files::Edge>>);
 
 pub(crate) struct PreparedDelta {
     items: Vec<mutations::PreparedChange>,
     deletes: Vec<mutations::Delete>,
     records: Vec<(String, Option<Value>)>,
+    edges: Vec<EdgeFile>,
     assets: Vec<(String, Option<VerifiedAsset>)>,
 }
 
@@ -24,6 +29,7 @@ impl PreparedDelta {
         items: Vec<(Value, Option<String>)>,
         deletes: Vec<mutations::Delete>,
         records: Vec<(String, Option<Value>)>,
+        edges: Vec<EdgeFile>,
         assets: Vec<(String, Option<VerifiedAsset>)>,
     ) -> Result<Self> {
         let mut paths = BTreeSet::new();
@@ -34,6 +40,21 @@ impl PreparedDelta {
                 return Err(Error::Invalid(
                     "Project settings cannot be deleted.".to_owned(),
                 ));
+            }
+            if path.starts_with("stats/") && value.is_none() {
+                return Err(Error::Invalid(
+                    "Statistics records cannot be removed.".to_owned(),
+                ));
+            }
+            if !paths.insert(path) {
+                return Err(Error::Invalid(
+                    "Portable path occurs twice in a change.".to_owned(),
+                ));
+            }
+        }
+        for (path, _) in &edges {
+            if edge_files::parse_path(path).is_none() {
+                return Err(Error::Invalid("Not an edge file path.".to_owned()));
             }
             if !paths.insert(path) {
                 return Err(Error::Invalid(
@@ -58,6 +79,7 @@ impl PreparedDelta {
             items,
             deletes,
             records,
+            edges,
             assets,
         })
     }
@@ -65,15 +87,15 @@ impl PreparedDelta {
     /// Caller prepares immutable objects outside the writer and records the ref
     /// operation in this same transaction. Generation prevents stale tree plans.
     pub(crate) fn apply(&self, tx: &Transaction<'_>, expected_generation: i64) -> Result<i64> {
-        let current: i64 = tx.query_row(
-            "SELECT generation FROM project_state WHERE singleton=1",
+        let (current, notification): (i64, i64) = tx.query_row(
+            "SELECT content_generation,generation FROM project_state WHERE singleton=1",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if current != expected_generation {
             return Err(Error::RevisionConflict);
         }
-        let next = current
+        let next = notification
             .checked_add(1)
             .ok_or_else(|| Error::Invalid("Project generation overflow.".to_owned()))?;
         for (path, value) in &self.records {
@@ -85,11 +107,26 @@ impl PreparedDelta {
             }
         }
         let mut domains = BTreeSet::from([ChangeDomain::History]);
-        if !self.records.is_empty() || !self.assets.is_empty() {
+        let (stats, settings): (Vec<_>, Vec<_>) = self
+            .records
+            .iter()
+            .partition(|(path, _)| path.starts_with("stats/"));
+        if !settings.is_empty() || !self.assets.is_empty() {
             domains.insert(ChangeDomain::Settings);
+        }
+        if !stats.is_empty() {
+            domains.insert(ChangeDomain::Activity);
+        }
+        if !self.edges.is_empty() {
+            domains.insert(ChangeDomain::Items);
         }
         let generation =
             mutations::apply_with_domains(tx, &self.items, &self.deletes, None, &domains)?;
+        // After the items, so a bucket's edges replace whatever deletion left.
+        for (path, edges) in &self.edges {
+            edges::install(tx, path, edges.as_ref())?;
+            git::mark_relation(tx, path, generation)?;
+        }
         for (path, asset) in &self.assets {
             if let Some(asset) = asset {
                 let owner = if path.starts_with("assets/") {
@@ -115,13 +152,8 @@ impl PreparedDelta {
                 git::mark_deleted(tx, path, generation)?;
             }
         }
-        let config = project::read_config(tx)?;
-        let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM item WHERE uuid=?1 AND type='workspace' AND state='active')", [config["defaultWorkspaceId"].as_str()], |row| row.get(0))?;
-        if !valid {
-            return Err(Error::Invalid(
-                "Default workspace is missing or inactive.".to_owned(),
-            ));
-        }
+        project::read_config(tx)?;
+        crate::store::folders::require_all_notes(tx)?;
         let orphan: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM asset_path a LEFT JOIN item i ON i.id=a.owner_id WHERE a.owner_id IS NOT NULL AND i.id IS NULL)", [], |row| row.get(0))?;
         if orphan {
             return Err(Error::Invalid(

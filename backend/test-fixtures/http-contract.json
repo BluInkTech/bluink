@@ -1,24 +1,17 @@
 {
   "read_changes": { "method": "POST", "required": [], "owner": "application/changes" },
-  "renew_editor_base": { "method": "POST", "required": ["leaseId", "id", "revision"], "owner": "application/changes" },
   "merge_item_draft": { "method": "POST", "required": ["id", "baseRevision", "submissionId", "device", "draft"], "owner": "application/merge" },
   "list_decisions": { "method": "POST", "required": [], "owner": "application/merge" },
   "preview_decision": { "method": "POST", "required": ["id"], "owner": "application/merge" },
-  "resolve_decision": { "method": "POST", "required": ["id", "expected", "selection", "device"], "owner": "application/merge" },
+  "resolve_decision": { "method": "POST", "required": ["id", "expected", "selection"], "owner": "application/merge" },
   "read_sync_status": { "method": "POST", "required": [], "owner": "application/sync" },
   "configure_sync": { "method": "POST", "required": [], "owner": "application/sync" },
   "sync_project": { "method": "POST", "required": [], "owner": "application/sync" },
-  "read_history_download": { "method": "POST", "required": [], "owner": "application/sync" },
-  "download_history_assets": { "method": "POST", "required": [], "owner": "application/sync" },
-  "clone_project": { "method": "POST", "required": ["origin", "destination"], "owner": "application/sync" },
-  "read_sync_auth": { "method": "POST", "required": ["origin"], "owner": "application/sync" },
-  "configure_sync_auth": { "method": "POST", "required": ["origin", "auth"], "owner": "application/sync" },
-  "inspect_sync_host": { "method": "POST", "required": ["origin"], "owner": "application/sync" },
-  "trust_sync_host": { "method": "POST", "required": ["origin", "trust"], "owner": "application/sync" },
-  "generate_sync_key": { "method": "POST", "required": ["origin", "key"], "owner": "application/sync" },
   "read_history_status": { "method": "POST", "required": [], "owner": "application/history" },
   "checkpoint_history": { "method": "POST", "required": [], "owner": "application/history" },
   "read_history": { "method": "POST", "required": [], "owner": "application/history" },
+  "read_device_labels": { "method": "POST", "required": ["observed"], "owner": "application/history" },
+  "name_device": { "method": "POST", "required": ["id", "name"], "owner": "application/history" },
   "read_history_item": { "method": "POST", "required": ["commitId", "itemId"], "owner": "application/history" },
   "create_named_version": { "method": "POST", "required": ["requestId", "title"], "owner": "application/history" },
   "preview_history_restore": { "method": "POST", "required": ["commitId"], "owner": "application/history" },
@@ -54,6 +47,14 @@
     "owner": "project/snippets"
   },
   "archive_snippet": {
+    "method": "POST",
+    "required": [
+      "id",
+      "revision"
+    ],
+    "owner": "project/snippets"
+  },
+  "restore_snippet": {
     "method": "POST",
     "required": [
       "id",
@@ -213,13 +214,13 @@
     ],
     "owner": "project/goals"
   },
-  "create_workspace_from_setup": {
+  "create_from_setup": {
     "method": "POST",
     "required": [
       "setup",
       "title"
     ],
-    "owner": "project/items"
+    "owner": "project/folders"
   },
   "read_item": {
     "method": "POST",
@@ -263,16 +264,11 @@
     ],
     "owner": "index/tasks"
   },
-  "delete_item": {
-    "method": "POST",
-    "required": [
-      "id"
-    ],
-    "owner": "project/items"
-  },
   "read_items": {
     "method": "POST",
-    "required": [],
+    "required": [
+      "ids"
+    ],
     "owner": "application/items"
   },
   "query_items": {
@@ -282,10 +278,10 @@
     ],
     "owner": "index/query"
   },
-  "resolve_workspace_notes": {
+  "resolve_notes": {
     "method": "POST",
     "required": [
-      "workspaceId",
+      "query",
       "ids"
     ],
     "owner": "application/items"
@@ -367,18 +363,63 @@
   "create_facet": {
     "method": "POST",
     "required": [
-      "kind",
       "key"
     ],
     "owner": "project/facets"
   },
-  "remove_facet": {
+  "relabel_paragraphs": {
     "method": "POST",
     "required": [
-      "kind",
-      "key"
+      "from"
     ],
     "owner": "project/facets"
+  },
+  "list_tags": {
+    "method": "POST",
+    "required": [],
+    "owner": "index/catalogue"
+  },
+  "create_tag": {
+    "method": "POST",
+    "required": [
+      "name"
+    ],
+    "owner": "project/tags"
+  },
+  "rename_tag": {
+    "method": "POST",
+    "required": [
+      "id",
+      "name"
+    ],
+    "owner": "project/tags"
+  },
+  "remove_tag": {
+    "method": "POST",
+    "required": [
+      "id"
+    ],
+    "owner": "project/tags"
+  },
+  "read_tag_tidying": {
+    "method": "POST",
+    "required": [],
+    "owner": "index/catalogue"
+  },
+  "merge_tags": {
+    "method": "POST",
+    "required": [
+      "from",
+      "into"
+    ],
+    "owner": "project/tags"
+  },
+  "suggest_tags": {
+    "method": "POST",
+    "required": [
+      "noteId"
+    ],
+    "owner": "index/catalogue"
   },
   "read_facet_counts": {
     "method": "POST",
@@ -387,36 +428,111 @@
     ],
     "owner": "index/relations"
   },
+  "read_map": {
+    "method": "POST",
+    "required": [
+      "groupBy",
+      "mode"
+    ],
+    "owner": "index/map"
+  },
+  "read_note_connections": {
+    "method": "POST",
+    "required": [
+      "noteId"
+    ],
+    "owner": "index/relations"
+  },
   "set_item_tags": {
     "method": "POST",
     "required": [
       "id",
-      "version",
       "tags"
     ],
     "owner": "project/items"
   },
-  "set_note_pin": {
-    "method": "POST",
-    "required": [
-      "noteId",
-      "version",
-      "pinned",
-      "scopeId"
-    ],
-    "owner": "project/pins"
-  },
-  "read_workspace_context": {
+  "read_project_context": {
     "method": "POST",
     "required": [],
-    "owner": "project/workspaces"
+    "owner": "project/folders"
   },
-  "remove_workspace": {
+  "set_start_page": {
+    "method": "POST",
+    "required": [
+      "page"
+    ],
+    "owner": "project/folders"
+  },
+  "set_project_timezone": {
+    "method": "POST",
+    "required": [
+      "timezone"
+    ],
+    "owner": "project/folders"
+  },
+  "list_smart_folders": {
+    "method": "POST",
+    "required": [],
+    "owner": "project/folders"
+  },
+  "create_smart_folder": {
+    "method": "POST",
+    "required": [
+      "title",
+      "query"
+    ],
+    "owner": "project/folders"
+  },
+  "update_smart_folder": {
     "method": "POST",
     "required": [
       "id",
       "version"
     ],
-    "owner": "project/workspaces"
+    "owner": "project/folders"
+  },
+  "archive_smart_folder": {
+    "method": "POST",
+    "required": [
+      "id",
+      "version"
+    ],
+    "owner": "project/folders"
+  },
+  "list_dashboards": {
+    "method": "POST",
+    "required": [],
+    "owner": "project/dashboards"
+  },
+  "read_dashboard": {
+    "method": "POST",
+    "required": [
+      "id"
+    ],
+    "owner": "project/dashboards"
+  },
+  "create_dashboard": {
+    "method": "POST",
+    "required": [
+      "folderId",
+      "title"
+    ],
+    "owner": "project/dashboards"
+  },
+  "update_dashboard": {
+    "method": "POST",
+    "required": [
+      "id",
+      "version"
+    ],
+    "owner": "project/dashboards"
+  },
+  "archive_dashboard": {
+    "method": "POST",
+    "required": [
+      "id",
+      "version"
+    ],
+    "owner": "project/dashboards"
   }
 }

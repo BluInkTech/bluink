@@ -5,13 +5,13 @@ use crate::structured_query::fixtures::{criteria, tag};
 
 use super::support::*;
 use axum::http::StatusCode;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::json;
 
 #[test]
 fn analytics_keep_date_defaults_query_scopes_and_storage_failure_classification() {
     let f = Fixture::new(false);
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today = crate::time::utc_date(Timestamp::now()).to_string();
     let empty = f.call("read_dashboard_analytics", json!({}));
     assert_eq!(empty["days"].as_array().unwrap().len(), 365);
     assert_eq!(
@@ -42,8 +42,9 @@ fn analytics_keep_date_defaults_query_scopes_and_storage_failure_classification(
     ] {
         f.error(name, body, StatusCode::BAD_REQUEST);
     }
-    let first=f.call("create_item",json!({"meta":{"type":"page","title":"First"},"tags":["research"],"content":page_content("one two three")}));
-    f.call("create_item",json!({"meta":{"type":"page","title":"Second"},"tags":["other"],"content":page_content("four five")}));
+    let [research, other] = ["Research", "Other"].map(|name| f.tag(name));
+    let first=f.call("create_item",json!({"meta":{"type":"page","title":"First"},"tags":[research],"content":page_content("one two three")}));
+    f.call("create_item",json!({"meta":{"type":"page","title":"Second"},"tags":[other],"content":page_content("four five")}));
 
     let bounds = json!({"startDate":today,"endDate":today});
     let all = f.call("read_dashboard_analytics", bounds.clone());
@@ -55,21 +56,21 @@ fn analytics_keep_date_defaults_query_scopes_and_storage_failure_classification(
     }
     let scoped = f.call(
         "read_dashboard_analytics",
-        json!({"startDate":today,"endDate":today,"query":criteria([tag("research")])}),
+        json!({"startDate":today,"endDate":today,"query":criteria([tag(&research)])}),
     );
     assert_eq!(scoped["summary"]["wordsAdded"], 3);
     assert_eq!(scoped["days"][0]["notesTouched"], 1);
     assert_eq!(
         f.call(
             "read_dashboard_day_details",
-            json!({"date":today,"query":criteria([tag("research")])})
+            json!({"date":today,"query":criteria([tag(&research)])})
         )["items"],
         json!([{"id":first["id"],"title":"First","wordsAdded":3,"wordsDeleted":0,"netWordChange":3,"editingEvents":1,"tasksCompleted":0}])
     );
     assert_eq!(
         f.call(
             "read_dashboard_day_details",
-            json!({"date":today,"query":criteria([tag("missing")])})
+            json!({"date":today,"query":criteria([tag("01a0e2a0-0000-7000-8000-00000000dead")])})
         ),
         json!({"date":today,"items":[]})
     );

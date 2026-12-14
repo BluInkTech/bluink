@@ -3,7 +3,7 @@
 
 //! Development-only generation from the types used by Rust dispatch and serde.
 
-use crate::domain::project::types::{CoverGradient, FacetKind, ItemState, ItemType};
+use crate::domain::project::types::{CoverGradient, FacetKind, ItemState, ItemType, ViewKind};
 use crate::structured_query::fixtures::{criteria, tag};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -77,8 +77,11 @@ fn generated() -> Vec<(&'static str, String)> {
     registry.visit::<crate::http::uploads::Uploaded>();
     registry.visit::<crate::http::RpcFailure>();
     registry.visit::<crate::domain::project::types::WritingGoalContent>();
-    registry.visit::<crate::domain::project::types::ViewContent>();
-    registry.visit::<crate::domain::project::home_widgets::WidgetConstraint>();
+    registry.visit::<crate::domain::project::folders::SmartFolderContent>();
+    // A tab's layout, which its type flattens.
+    registry.visit::<crate::domain::project::folders::ViewSettings>();
+    registry.visit::<crate::domain::project::types::ViewKind>();
+    registry.visit::<crate::domain::project::widgets::WidgetConstraint>();
     let mut types = HEADER.to_owned();
     for declaration in registry.declarations.values() {
         writeln!(types, "export {declaration}").unwrap();
@@ -100,6 +103,7 @@ fn generated() -> Vec<(&'static str, String)> {
         ("ItemState", ItemState::VALUES),
         ("FacetKind", FacetKind::VALUES),
         ("CoverGradient", CoverGradient::VALUES),
+        ("ViewKind", ViewKind::VALUES),
     ] {
         writeln!(runtime, "export const {name} = {{").unwrap();
         for (key, value) in values {
@@ -109,14 +113,32 @@ fn generated() -> Vec<(&'static str, String)> {
     }
     writeln!(
         runtime,
-        "export const homeWidgetConstraints = {} satisfies import('./types.js').WidgetConstraint[]",
-        serde_json::to_string(&crate::domain::project::home_widgets::definitions()).unwrap()
+        "export const dashboardWidgetConstraints = {} satisfies import('./types.js').WidgetConstraint[]",
+        serde_json::to_string(&crate::domain::project::widgets::definitions()).unwrap()
     )
     .unwrap();
     writeln!(
         runtime,
-        "export const homeWidgetTitleLength = {}",
-        crate::domain::project::home_widgets::TITLE_LENGTH
+        "export const dashboardWidgetTitleLength = {}",
+        crate::domain::project::widgets::TITLE_LENGTH
+    )
+    .unwrap();
+    writeln!(
+        runtime,
+        "export const dashboardDescriptionLength = {}",
+        crate::domain::project::widgets::DESCRIPTION_LENGTH
+    )
+    .unwrap();
+    writeln!(
+        runtime,
+        "export const smartFolderTitleLength = {}",
+        crate::domain::project::folders::TITLE_LENGTH
+    )
+    .unwrap();
+    writeln!(
+        runtime,
+        "export const orderKeyLength = {}",
+        crate::domain::project::position::MAX_LENGTH
     )
     .unwrap();
     writeln!(
@@ -151,14 +173,18 @@ fn wire_examples() -> String {
     let requests = [
         (
             "validate_query",
-            json!({"document":{"version":1,"clauses":[{"polarity":"required","predicate":{"kind":"tag","key":"fiction"}}],"sort":[]}}),
+            json!({"document":{"version":1,"clauses":[{"polarity":"required","predicate":{"kind":"tag","id":"00000000-0000-7000-8000-000000000601"}}],"sort":[]}}),
         ),
         ("read_query_capabilities", json!({})),
         (
             "query_items",
-            json!({"query":criteria([tag("fiction")]), "limit":null}),
+            json!({"query":criteria([tag("00000000-0000-7000-8000-000000000601")]), "limit":null}),
         ),
         ("read_item", json!({"id":id})),
+        (
+            "read_map",
+            json!({"query":criteria([tag("00000000-0000-7000-8000-000000000601")]),"search":null,"groupBy":{"kind":"tag"},"edges":"links","mode":"notes"}),
+        ),
         ("read_items", json!({"ids":[id]})),
         ("create_item", json!({})),
         ("read_export", json!({"jobId":"job"})),
@@ -171,7 +197,7 @@ fn wire_examples() -> String {
             json!({"source":{"kind":"note","id":id},"format":"pdf","start":false,"themeId":"classic","outsideLinks":"error","profile":"default"}),
         ),
     ];
-    for (operation, value) in requests {
+    for (operation, value) in requests.into_iter().chain(folder_requests(id)) {
         Request::decode(operation, &serde_json::to_vec(&value).unwrap()).unwrap();
         writeln!(
             source,
@@ -186,7 +212,8 @@ fn wire_examples() -> String {
     let task: crate::records::TaskRecord = serde_json::from_value(json!({
         "noteId":id,"taskId":"task-1","revision":"revision-1","noteTitle":"Example","text":"Read the chapter",
         "createdAt":item.created_at,"modifiedAt":item.modified_at,"completedAt":null,"dueDate":null,
-        "properties":{"context":"calls"}
+        "properties":{"context":"calls"},"notes":"Ask about the second half.",
+        "checklist":[{"id":"step-1","text":"Find the page","done":true}]
     })).unwrap();
     let outline = json!({"kind":"page", "pageId":id, "children":[]});
     let _: crate::domain::publication::OutlineNode =
@@ -249,6 +276,46 @@ fn generated_contracts_match_rust_and_wire_examples() {
             "Run npm run contracts:generate after changing the contract."
         );
     }
+}
+
+/// Smart folder, dashboard and start page requests, as the browser sends
+/// them.
+fn folder_requests(id: &str) -> [(&'static str, serde_json::Value); 9] {
+    use serde_json::json;
+    let rules = criteria([tag("00000000-0000-7000-8000-000000000601")]);
+    let tab = "00000000-0000-7000-8000-000000000502";
+    [
+        ("read_project_context", json!({})),
+        ("set_start_page", json!({"page":{"kind":"folder","id":id}})),
+        ("list_dashboards", json!({})),
+        (
+            "create_dashboard",
+            json!({"folderId":id,"title":"Weekly review","description":"Fridays.","widgets":[
+                {"id":id,"title":"Projects","description":"Those still moving.","folderId":id,"config":{"kind":"view","tabs":[
+                    {"id":tab,"title":"Active","kind":"table","query":rules,"table":{"columns":[{"field":"title"}]}}
+                ]}},
+                {"id":tab,"config":{"kind":"links","links":[{"target":{"kind":"dashboard","id":id},"label":"Home"}]}}
+            ],"place":{"kind":"first"}}),
+        ),
+        (
+            "update_dashboard",
+            json!({"id":id,"version":"revision-1","folderId":id,"description":null,"place":{"kind":"after","id":id}}),
+        ),
+        (
+            "create_smart_folder",
+            json!({"title":"Drafts","query":rules,"calendarField":"meta.due_date","place":{"kind":"last"}}),
+        ),
+        (
+            "update_smart_folder",
+            json!({"id":id,"version":"revision-1","calendarField":null,"defaultDashboardId":id,"place":{"kind":"after","id":id}}),
+        ),
+        ("resolve_notes", json!({"query":rules,"ids":[id],"limit":5})),
+        // A folder's tags, counted over its rules.
+        (
+            "read_facet_counts",
+            json!({"kind":"tag","keys":[],"query":rules}),
+        ),
+    ]
 }
 
 fn theme_wire_examples(

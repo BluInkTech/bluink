@@ -6,14 +6,10 @@ use super::{
     repository,
 };
 use crate::domain::project::identity::ItemId;
-use crate::store::io::{self, LockMode};
+use crate::store::io;
 use git2::{Oid, Repository};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
-};
+use std::path::Path;
 
 const TAG_PREFIX: &str = "refs/tags/bluink/versions/";
 
@@ -114,21 +110,26 @@ impl History {
             .asset_directory(Path::new(""))
             .join(filename);
         let entry = repo.find_commit(commit)?.tree()?.get_path(&path)?;
-        let pointer = super::lfs::Pointer::parse(repo.find_blob(entry.id())?.content())?;
-        self.ensure_history_asset(&repo, &pointer)?;
-        pointer.verified_path(repo.path())
+        let bytes = repo.find_blob(entry.id())?;
+        let asset = checkpoints::install_asset_bytes(&self.root, bytes.content())?;
+        checkpoints::available_asset_path(&self.root, asset.oid(), asset.size())
     }
     pub(crate) fn historical_item(
         &self,
         request: &super::model::HistoryItemRequest,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<Option<serde_json::Value>> {
         let repo = checkpoints::open(&self.root)?;
         let commit = super::history::reachable(&repo, &request.commit_id)?;
         let path = item_path(&request.item_id)?;
-        let entry = repo.find_commit(commit)?.tree()?.get_path(&path)?;
+        // A checkpoint from before the item was made, or after it was removed, has none.
+        let entry = match repo.find_commit(commit)?.tree()?.get_path(&path) {
+            Ok(entry) => entry,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let value = serde_json::from_slice(repo.find_blob(entry.id())?.content())?;
         crate::domain::project::item::validate_item(&value, &request.item_id)?;
-        Ok(value)
+        Ok(Some(value))
     }
     pub(crate) fn history(&self, request: &HistoryRequest) -> Result<HistoryPage> {
         checkpoints::history::read(&self.root, self.canonical()?.as_ref(), request)
@@ -139,7 +140,7 @@ impl History {
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _process = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         let canonical = self.canonical()?;
         checkpoints::recover(&repo, &canonical)?;
@@ -219,97 +220,4 @@ pub(super) fn write_named_tag(
         false,
     )?;
     version(repo, &repo.find_reference(&name)?)
-}
-
-/// Availability is a display hint, not integrity validation. Downloads and
-/// restores verify object hashes before using their bytes. Shared immutable asset
-/// subtrees are checked once per history page, even across many prose revisions.
-#[derive(Default)]
-pub(super) struct AttachmentPresence {
-    blobs: BTreeMap<Oid, bool>,
-    trees: BTreeMap<(Oid, String), bool>,
-}
-
-// Bluink never removes local attachment bytes, so a subtree whose attachments
-// were all present stays available. Missing ones may be downloaded later and
-// are rechecked on each request.
-type Available = BTreeSet<(PathBuf, Oid, String)>;
-static AVAILABLE: LazyLock<Mutex<Available>> = LazyLock::new(Mutex::default);
-
-/// A page's history needs only that page's attachments; project history needs
-/// every attachment and theme file.
-pub(super) fn attachments_available(
-    repo: &Repository,
-    tree: &git2::Tree<'_>,
-    page: Option<&str>,
-    known: &mut AttachmentPresence,
-) -> Result<bool> {
-    let mut available = true;
-    if let Some(id) = page {
-        let directory = ItemId::try_from(id)?.asset_directory(Path::new(""));
-        if let Ok(entry) = tree.get_path(&directory) {
-            let prefix = directory.to_string_lossy().replace('\\', "/");
-            available &= attachment_tree(repo, &repo.find_tree(entry.id())?, &prefix, known)?;
-        }
-        return Ok(available);
-    }
-    for name in ["assets", "themes"] {
-        if let Some(entry) = tree.get_name(name) {
-            available &= attachment_tree(repo, &repo.find_tree(entry.id())?, name, known)?;
-        }
-    }
-    Ok(available)
-}
-
-fn attachment_tree(
-    repo: &Repository,
-    tree: &git2::Tree<'_>,
-    prefix: &str,
-    known: &mut AttachmentPresence,
-) -> Result<bool> {
-    if prefix.bytes().filter(|byte| *byte == b'/').count() > 16 {
-        return Err(failure("Attachment tree is too deeply nested"));
-    }
-    let key = (tree.id(), prefix.to_owned());
-    if let Some(available) = known.trees.get(&key) {
-        return Ok(*available);
-    }
-    let shared = (repo.path().to_owned(), tree.id(), prefix.to_owned());
-    let cache = || {
-        AVAILABLE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    if cache().contains(&shared) {
-        return Ok(true);
-    }
-    let mut available = true;
-    for entry in tree {
-        let path = format!("{prefix}/{}", entry.name()?);
-        if entry.kind() == Some(git2::ObjectType::Tree) {
-            available &= attachment_tree(repo, &repo.find_tree(entry.id())?, &path, known)?;
-            continue;
-        }
-        if repository::tracked(&path) != Some(repository::Kind::Binary) {
-            continue;
-        }
-        let present = known.blobs.get(&entry.id()).map_or_else(
-            || -> Result<bool> {
-                let pointer = super::lfs::Pointer::parse(repo.find_blob(entry.id())?.content())?;
-                Ok(pointer.path(repo.path()).try_exists()?)
-            },
-            |present| Ok(*present),
-        )?;
-        known.blobs.insert(entry.id(), present);
-        available &= present;
-    }
-    known.trees.insert(key, available);
-    if available {
-        let mut cache = cache();
-        if cache.len() >= 4096 {
-            cache.clear();
-        }
-        cache.insert(shared);
-    }
-    Ok(available)
 }

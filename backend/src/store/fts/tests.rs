@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod paragraphs;
+
 #[test]
 fn title_changes_keep_body_postings_and_removal_clears_both() {
     let mut connection = rusqlite::Connection::open_in_memory().unwrap();
@@ -42,6 +44,55 @@ fn title_changes_keep_body_postings_and_removal_clears_both() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn unchanged_body_text_keeps_its_postings_and_changed_text_replaces_them() {
+    let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection.execute_batch(crate::store::SCHEMA).unwrap();
+    // The projection row stands alone here, without its item.
+    connection
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
+    let tx = connection.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO item_projection(item_id,preview,analyzed_text_hash,word_count) VALUES(1,'','',0)",
+        [],
+    )
+    .unwrap();
+    let hits = |word: &str| {
+        tx.query_row(
+            "SELECT count(*) FROM item_fts WHERE item_fts MATCH ?1",
+            [normalize::fts_token(word)],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    Prepared::of("old heading", "article words")
+        .install(&tx, 1)
+        .unwrap();
+    assert_eq!((hits("old"), hits("article")), (1, 1));
+    // Without its body row, an install that wrote the body again would restore it.
+    tx.execute("DELETE FROM item_fts WHERE rowid=3", [])
+        .unwrap();
+    Prepared::of("new heading", "article words")
+        .install(&tx, 1)
+        .unwrap();
+    assert_eq!((hits("old"), hits("new"), hits("article")), (0, 1, 0));
+    Prepared::of("new heading", "other words")
+        .install(&tx, 1)
+        .unwrap();
+    assert_eq!((hits("new"), hits("other"), hits("article")), (1, 1, 0));
+    // A rebuild clears the projection with the index, so the next install writes both.
+    tx.execute_batch(
+        "INSERT INTO item_fts(item_fts) VALUES('delete-all');
+         UPDATE item_projection SET analyzed_text_hash=''",
+    )
+    .unwrap();
+    Prepared::of("new heading", "other words")
+        .install(&tx, 1)
+        .unwrap();
+    assert_eq!((hits("new"), hits("other")), (1, 1));
 }
 
 /// FTS-only control for the full immutable-body autosave gate. Run explicitly;

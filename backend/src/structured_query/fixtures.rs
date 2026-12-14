@@ -39,8 +39,9 @@ pub(crate) fn phrase(value: &str) -> Condition {
     })
 }
 
-pub(crate) fn tag(key: &str) -> Condition {
-    required(Predicate::Tag { key: key.into() })
+/// Notes with the tag whose item ID is `id`.
+pub(crate) fn tag(id: &str) -> Condition {
+    required(Predicate::Tag { id: id.into() })
 }
 
 pub(crate) fn label(key: &str) -> Condition {
@@ -77,12 +78,6 @@ pub(crate) fn at_most(key: &str, value: &str) -> Condition {
 
 pub(crate) fn has(key: &str) -> Condition {
     required(Predicate::Has { field: key.into() })
-}
-
-pub(crate) fn pinned() -> Condition {
-    required(Predicate::Is {
-        value: StatePredicate::Pinned,
-    })
 }
 
 pub(crate) fn archived() -> Condition {

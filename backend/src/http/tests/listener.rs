@@ -11,7 +11,7 @@ fn listener_admission_bind_failures_idempotent_stop_and_restart_are_owned_by_rus
     let f = Fixture::new(false);
     let root = tempfile::tempdir().unwrap();
     let uninitialized = ApplicationHandle::new(ApplicationOptions {
-        workspace_template_path: concat!(
+        starter_path: concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/resources/workspace-starter.json"
         )

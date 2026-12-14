@@ -421,8 +421,8 @@ fn restore_declaration(
     overlay: &mut Overlay<'_>,
     unit: &mut Unit,
 ) -> Result<(), String> {
-    let Dependency::Named { kind, .. } = dependency else {
-        return Err("Expected a named declaration".into());
+    let Some(declaration) = dependency.declaration_type() else {
+        return Err("Expected a declaration".into());
     };
     let id = dependency.target_id();
     let existing = read(overlay, &id)?;
@@ -452,7 +452,7 @@ fn restore_declaration(
             .take()
             .ok_or("Missing restoration source")?
     };
-    if restored["meta"]["type"] != kind.as_str() {
+    if restored["meta"]["type"] != declaration {
         return Err("A declaration changed type; preserve both inputs.".into());
     }
     restored["meta"]["state"] = json!("active");

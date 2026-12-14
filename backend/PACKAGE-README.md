@@ -1,12 +1,95 @@
 # Bluink
 
-Install and run Bluink with Node.js 26 or newer:
+Bluink is a local writing and publishing workspace. You collect, write and
+organise notes in your browser, then publish them as PDF, Word, EPUB, HTML or a
+website. Your project stays on your computer.
+
+## Start writing
+
+Install Bluink with Node.js 26 or newer, then start it:
 
 ```sh
 npm install --global bluink@alpha
-bluink --help
-bluink server --project ./my-writing
+bluink
 ```
+
+The first time, Bluink creates your default project and opens it in your
+browser. Keep the terminal window open while you write; to quit, press Ctrl+C
+or close the window. Next time, run `bluink` again from any folder. Run
+`bluink --help` to see every command.
+
+Your default project lives in Bluink's application data folder
+(`%LOCALAPPDATA%\Bluink` on Windows, `~/Library/Application Support/Bluink` on
+macOS, `~/.local/share/bluink` on Linux). `bluink projects list` shows where.
+
+To keep a project in a folder of your choice, create it there and open it by
+folder or by name:
+
+```sh
+bluink init my-novel
+bluink -P my-novel
+bluink --project-name my-novel
+bluink projects default --project-name my-novel
+```
+
+The first project you create becomes your default. Bluink never picks a project
+from the folder you are in, and never turns a folder into a project unless you
+run `bluink init` there. A project folder holds `project.sqlite3` and its local
+history in `history.git`. Keep it on a local disk outside OneDrive, Dropbox or
+iCloud folders; use sync, below, to work on more than one device.
+
+To update, run `npm install --global bluink@alpha` again.
+
+## Export from the command line
+
+Find a note's ID with `bluink notes`, then export it. Commands use your default
+project unless you add `-P <folder>` or `--project-name <name>`. Output paths
+must be new; Bluink does not overwrite an existing export.
+
+```sh
+bluink notes
+bluink notes "chapter one"
+bluink export docx NOTE_ID -o new-note.docx
+bluink export pdf NOTE_ID --include-linked -o new-book.pdf
+bluink publication list -P my-novel
+bluink publication generate PUBLICATION_ID -P my-novel --format docx -o new-publication.docx
+```
+
+HTML, websites, PDF and Word share reusable publication themes. Use the app's
+Publication themes workspace to create a theme, preview all four outputs, and
+apply shared or format-specific appearance overrides.
+
+## History and sync
+
+Local history works offline without an installed Git executable. To exchange
+changes between devices, connect a local bare repository or an SSH/HTTPS Git
+URL. HTTPS and SSH repositories need Git 2.39 or later (and Git LFS 3 for
+attachments) and use your Git sign-in: Git Credential Manager for HTTPS, your
+SSH agent and keys for SSH. Close any server using the same project before a
+standalone sync or restore.
+
+```sh
+bluink history --limit 10
+bluink sync connect /absolute/path/to/writing.git --create
+bluink sync
+bluink sync status
+bluink sync clone /absolute/path/to/writing.git second-copy
+bluink restore CHECKPOINT_ID --item NOTE_ID
+bluink restore CHECKPOINT_ID --item NOTE_ID --confirm REVIEW_TOKEN
+```
+
+A device keeps one copy of each project. Cloning, importing or restoring a
+project this device already has needs `--replace`; the current copy is renamed
+aside, not deleted.
+
+A restore without `--confirm` prints a preview only; confirm with the
+`reviewToken` from that preview. A changed project needs a fresh preview.
+Without `--item`, the whole project is restored. `bluink sync disconnect`
+removes only the destination. Archiving or deleting removes content from the
+current version only: earlier checkpoints, and any destination they were synced
+to, keep it.
+
+## Installation details
 
 The package supports Windows x64, Linux x64 with glibc, and macOS arm64. npm
 installs Bluink's native part for your machine as one of the optional
@@ -14,38 +97,14 @@ installs Bluink's native part for your machine as one of the optional
 `@bluink/cli-darwin-arm64`), and Node.js loads it. No package runs an install
 script, so npm's default script policy needs no exceptions; don't install with
 `--omit=optional`, which skips the native part.
-Exact npm dependencies provide the compiled Web interface and Fonts. The PDF
-engine is built into the native addon.
-Installation requires network access; ordinary offline use needs no resource
-downloads or separate compiler installation. HTML, websites, PDF and Word
-(DOCX) share reusable publication themes. PDF uses the built-in Typst engine;
-Word is generated natively with embedded offline fonts. No Python installation
-is required. Calendar versions use YY.M.BUILD with an optional
-prerelease suffix.
 
-```sh
-bluink export docx --project ./my-writing --note PAGE_ID --out ./new-note.docx
-bluink export docx --project ./my-writing --note PAGE_ID --include-linked --out ./new-book.docx
-bluink publication generate --project ./my-writing --id PUBLICATION_ID --format docx --output ./new-publication.docx
-```
+Exact npm dependencies provide the compiled web interface and fonts. The PDF
+engine, Typst, is built into the native part; Word is generated natively with
+embedded offline fonts. Installation needs network access; everyday use works
+offline, with no resource downloads, compiler or Python installation. Calendar
+versions use YY.M.BUILD with an optional prerelease suffix.
 
-Output paths must be new; Bluink does not overwrite an existing export.
-Use the app's Publication themes workspace to create a reusable theme, preview
-all four outputs, and apply shared or format-specific appearance overrides.
-
-Local Git history works offline without an installed Git executable. To exchange changes, connect a local bare repository or an SSH/HTTPS Git URL. Use Settings › Sync for credentials and SSH host trust. Close any server using the same project before a standalone sync or restore.
-
-```sh
-bluink history --project ./my-writing --limit 10
-bluink sync --project ./my-writing --origin /absolute/path/to/writing.git --create
-bluink sync --project ./my-writing
-bluink sync --project ./my-writing --status
-bluink sync --open-from /absolute/path/to/writing.git --destination ./second-copy
-bluink restore --project ./my-writing --checkpoint COMMIT_ID --item PAGE_ID
-bluink restore --project ./my-writing --checkpoint COMMIT_ID --item PAGE_ID --confirm --review-token REVIEWED_TOKEN
-```
-
-The first restore prints a preview only. Use its `reviewToken` for the confirmed restore. A changed project needs a fresh preview. Omitting `--item` previews or restores the entire project. `bluink sync --disconnect` removes only the destination.
+## Licensing
 
 Bluink-owned backend code is MPL-2.0; the compiled frontend is proprietary.
 Component licences and third-party notices accompany their packages. Public

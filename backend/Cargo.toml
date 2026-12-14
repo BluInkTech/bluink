@@ -26,8 +26,8 @@ bluink-format = { path = "format" }
 anyhow = "1.0.104"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-uuid = { version = "1.26.1", features = ["v4", "v7"] }
+jiff = { version = "=1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+uuid = { version = "1.26.1", features = ["v7"] }
 rayon = "1.11"
 tracing = "0.1.44"
 regex = "1.12"
@@ -36,18 +36,16 @@ url = "2.5"
 minijinja = { version = "2.24.0", features = ["fuel"] }
 base64 = "0.22.1"
 crossbeam-channel = "0.5"
-chrono-tz = "0.10"
-iana-time-zone = "0.1.65"
-hostname = "0.4"
 tempfile = "3.27"
 percent-encoding = "2.3"
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "signal"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "multipart"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "multipart", "ws"] }
 http-body-util = "0.1"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"] }
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+crossterm = { version = "0.29.0", default-features = false, features = ["windows"] }
+unicode-width = "0.2.2"
 quick-xml = { version = "0.42", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"] }
@@ -55,21 +53,17 @@ resvg = { version = "0.47", default-features = false, features = ["text", "raste
 typst = "=0.15.1"
 typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
-git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
-russh = { version = "0.65.1", default-features = false, features = ["ring", "rsa"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls-manual-roots"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-platform-verifier = "0.7.1"
+git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2", "https"] }
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "backup", "hooks", "cache"] }
+oxipng = { version = "10.2.1", default-features = false }
+smallpeg = "=0.15.0"
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "wrap_help", "color", "string"] }
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 ts-rs = { version = "12.0.1", features = ["serde-json-impl", "no-serde-warnings"] }
 tower = { version = "0.5", features = ["util"] }
-
-[target.'cfg(unix)'.dev-dependencies]
-portable-pty = "0.9"
-vt100 = "0.16"
-tokio = { version = "1", features = ["macros"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [target.'cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))'.dependencies]
 libc = "0.2"

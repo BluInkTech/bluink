@@ -14,7 +14,6 @@ use crate::structured_query::document::{ConditionDiagnostic, QueryDocument};
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct DocumentQueryRequest {
     document: QueryDocument,
-    pin_scope_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,16 +34,12 @@ impl Application {
         let _operation = self.begin_operation()?;
         self.database()?
             .read(|tx| {
-                let diagnostics = match query::compile(
-                    tx,
-                    &request.document,
-                    request.pin_scope_id.as_deref(),
-                    reads::timezone(tx)?,
-                ) {
-                    Ok(_) => Vec::new(),
-                    Err(crate::store::Error::InvalidQuery(diagnostics)) => diagnostics,
-                    Err(error) => return Err(error),
-                };
+                let diagnostics =
+                    match query::compile_filter(tx, &request.document, reads::timezone(tx)?, 0) {
+                        Ok(_) => Vec::new(),
+                        Err(crate::store::Error::InvalidQuery(diagnostics)) => diagnostics,
+                        Err(error) => return Err(error),
+                    };
                 Ok(QueryValidation {
                     valid: diagnostics.is_empty(),
                     diagnostics,

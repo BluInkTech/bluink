@@ -295,12 +295,15 @@ fn ordered<T: Serialize>(left: &T, right: &T) -> Result<(), String> {
 }
 
 fn validate_source(source: &Source) -> Result<(), String> {
+    use crate::domain::project::identity::is_item_id;
     let valid = match source {
-        Source::Commit { id, device, .. } => !id.is_empty() && !device.is_empty(),
+        Source::Commit { id, device, .. } => {
+            !id.is_empty() && device.as_deref().is_none_or(is_item_id)
+        }
         Source::Draft {
             submission_id,
             device,
-        } => !submission_id.is_empty() && !device.is_empty(),
+        } => !submission_id.is_empty() && is_item_id(device),
         Source::Revision {
             revision,
             modified_at,
@@ -327,7 +330,7 @@ pub(crate) fn read(item: &Value) -> Result<Record, String> {
         record.proposal.selected(resolution.selection)?;
     }
     if let Some(resolution) = &record.resolution
-        && (resolution.device.trim().is_empty()
+        && (!crate::domain::project::identity::is_item_id(&resolution.device)
             || !crate::domain::project::item::is_canonical_instant(&resolution.resolved_at))
     {
         return Err("Conflict resolution needs a device and canonical timestamp".into());
@@ -337,12 +340,9 @@ pub(crate) fn read(item: &Value) -> Result<Record, String> {
 
 /// Called by canonical item validation; do not recurse into that validator here.
 pub(crate) fn validate_item(item: &Value, id: &str) -> Result<(), String> {
-    if item["meta"] != json!({"type":"conflict", "state":"active"})
-        || item.get("tags").is_some()
-        || item.get("pins").is_some()
-    {
+    if item["meta"] != json!({"type":"conflict", "state":"active"}) {
         return Err(
-            "Conflict records cannot be archived, tagged, pinned or given authored metadata".into(),
+            "Conflict records cannot be archived, tagged or given authored metadata".into(),
         );
     }
     if read(item)?.proposal.id() != id {

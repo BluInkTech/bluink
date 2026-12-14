@@ -44,14 +44,6 @@ pub(crate) fn materialize(
                 crate::domain::project::assemble::assemble_item(&fields, before, timezone, values)?;
             value["meta"] = fields["meta"].clone();
             value["createdAt"] = Value::String(created_at);
-            for key in ["tags", "pins"] {
-                if fields.get(key).is_none() {
-                    value
-                        .as_object_mut()
-                        .ok_or("Invalid merged envelope")?
-                        .remove(key);
-                }
-            }
             validate_item(
                 &value,
                 value["id"].as_str().ok_or("Merged item has no identity")?,
@@ -71,6 +63,23 @@ pub(crate) fn merge_item(
     right: Option<&Value>,
 ) -> Result<ItemMerge, String> {
     let mut merge = Merger::new(context)?;
+    // When nothing changed the item since the base, the preferred left side is
+    // the result the field rules below would reach, without diffing it. An
+    // editor saving against the current revision always takes this path.
+    if merge.prefer_left
+        && let (Some(base), Some(left), Some(right)) = (base, left, right)
+        && (std::ptr::eq(base, right) || base == right)
+        && left["meta"]["type"] != "conflict"
+        && right["meta"]["type"] != "conflict"
+    {
+        validate_item(left, &context.target)?;
+        validate_item(right, &context.target)?;
+        return Ok(ItemMerge {
+            candidate: ItemCandidate::Existing(left.clone()),
+            decisions: Vec::new(),
+            followups: Vec::new(),
+        });
+    }
     for item in [base, left, right].into_iter().flatten() {
         validate_item(item, &context.target)?;
     }
@@ -169,8 +178,6 @@ pub(crate) fn semantic(item: &Value) -> Result<Value, String> {
     for key in VOLATILE {
         object.remove(*key);
     }
-    normalize_set(&mut item, "tags")?;
-    normalize_set(&mut item, "pins")?;
     match item["meta"]["type"].as_str() {
         Some("page" | "template") => {
             normalize_set(&mut item["content"], "ignoredFindings")?;
@@ -219,9 +226,6 @@ impl Merger<'_> {
     ) -> Result<Value, String> {
         let kind = left["meta"]["type"].as_str().ok_or("Item has no type")?;
         self.object(path, base, left, right, |merge, child, key, b, l, r| {
-            if matches!(key, "tags" | "pins") {
-                return set(b, l, r);
-            }
             if let Agreement::Chosen(value) = unchanged(b, l, r) {
                 return Ok(value.cloned());
             }
@@ -258,7 +262,7 @@ impl Merger<'_> {
                 | ("snippet", "paragraph", Some(l), Some(r)) => {
                     merge.document(child, b, l, r).map(Some)
                 }
-                ("workspace", "widgets", Some(l), Some(r)) => merge
+                ("dashboard", "widgets", Some(l), Some(r)) => merge
                     .sequence(child, b, l, r, |v| v.get("id")?.as_str(), Self::fields)
                     .map(Some),
                 ("publication", "outline", Some(l), Some(r)) => merge

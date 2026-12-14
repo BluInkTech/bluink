@@ -142,12 +142,11 @@ fn inferred(value: &Value) -> Type {
 }
 
 fn field_id(tx: &Transaction<'_>, key: &str) -> Result<i64> {
-    tx.execute("INSERT INTO field_definition(key,normalization_version) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING", params![key,normalize::VERSION])?;
-    Ok(tx.query_row(
-        "SELECT id FROM field_definition WHERE key=?1",
-        [key],
-        |row| row.get(0),
-    )?)
+    tx.prepare_cached("INSERT INTO field_definition(key,normalization_version) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING")?
+        .execute(params![key, normalize::VERSION])?;
+    Ok(tx
+        .prepare_cached("SELECT id FROM field_definition WHERE key=?1")?
+        .query_row([key], |row| row.get(0))?)
 }
 
 /// Changed keys only. The caller already validated the canonical metadata.
@@ -172,10 +171,8 @@ pub(crate) fn replace(
             validate_field(tx, key, value)?;
         }
         let field = field_id(tx, key)?;
-        tx.execute(
-            "DELETE FROM field_presence WHERE item_id=?1 AND field_id=?2",
-            params![item_id, field],
-        )?;
+        tx.prepare_cached("DELETE FROM field_presence WHERE item_id=?1 AND field_id=?2")?
+            .execute(params![item_id, field])?;
         let Some(value) = value else {
             continue;
         };
@@ -186,10 +183,8 @@ pub(crate) fn replace(
         } else {
             "value"
         };
-        tx.execute(
-            "INSERT INTO field_presence(item_id,field_id,value_state,observed_type) VALUES(?1,?2,?3,?4)",
-            params![item_id, field, state, (!value.is_null()).then(||inferred(value).as_str())],
-        )?;
+        tx.prepare_cached("INSERT INTO field_presence(item_id,field_id,value_state,observed_type) VALUES(?1,?2,?3,?4)")?
+            .execute(params![item_id, field, state, (!value.is_null()).then(|| inferred(value).as_str())])?;
         if state != "value" {
             continue;
         }
@@ -217,12 +212,12 @@ fn validate_field(tx: &Transaction<'_>, key: &str, value: &Value) -> Result<()> 
     if value.is_null() {
         return Ok(());
     }
-    let body:Option<i64> = tx.prepare_cached("SELECT i.body_id FROM field_definition f JOIN item i ON i.id=f.declaration_id WHERE f.key=?1 AND i.state='active'")?
+    let declaration:Option<i64> = tx.prepare_cached("SELECT i.id FROM field_definition f JOIN item i ON i.id=f.declaration_id WHERE f.key=?1 AND i.state='active'")?
         .query_row([key],|row|row.get(0)).optional()?;
-    if let Some(body) = body {
+    if let Some(declaration) = declaration {
         let content: String = tx
-            .prepare_cached("SELECT content_json FROM body WHERE id=?1")?
-            .query_row([body], |row| row.get(0))?;
+            .prepare_cached("SELECT content_json FROM item_body WHERE item_id=?1")?
+            .query_row([declaration], |row| row.get(0))?;
         let content = serde_json::from_str(&content)?;
         crate::domain::project::properties::ValidatedDeclaration::read(&content)
             .and_then(|declaration| declaration.validate(value))
@@ -276,24 +271,18 @@ fn project_member(
         Value::Bool(value) => number = Some(if *value { 1.0 } else { 0.0 }),
         _ => return Ok(()),
     }
-    tx.execute("INSERT OR IGNORE INTO field_value(item_id,field_id,text_value,number_value,time_value,choice_sort) VALUES(?1,?2,?3,?4,?5,?6)", params![item_id,field,text,number,time,choice_sort])?;
+    tx.prepare_cached("INSERT OR IGNORE INTO field_value(item_id,field_id,text_value,number_value,time_value,choice_sort) VALUES(?1,?2,?3,?4,?5,?6)")?
+        .execute(params![item_id, field, text, number, time, choice_sort])?;
     Ok(())
 }
 
 pub(crate) fn time_value(kind: Type, value: &str) -> Result<i64> {
     if kind == Type::Date {
-        let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        let date = jiff::civil::Date::strptime("%Y-%m-%d", value)
             .map_err(|error| Error::Invalid(error.to_string()))?;
-        Ok(date
-            .signed_duration_since(
-                chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                    .ok_or_else(|| Error::Invalid("Invalid epoch.".into()))?,
-            )
-            .num_days())
+        Ok(crate::time::epoch_days(date))
     } else {
-        chrono::DateTime::parse_from_rfc3339(value)
-            .map(|date| date.timestamp_millis())
-            .map_err(|error| Error::Invalid(error.to_string()))
+        crate::time::parse_instant_millis(value).map_err(Error::Invalid)
     }
 }
 
@@ -319,7 +308,7 @@ pub(crate) fn schema(tx: &Transaction<'_>) -> Result<crate::structured_query::sc
         let options = options
             .query_map([definition.id], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let declaration = tx.query_row("SELECT i.revision,b.content_json FROM field_definition f JOIN item i ON i.id=f.declaration_id JOIN body b ON b.id=i.body_id WHERE f.id=?1",[definition.id],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional()?;
+        let declaration = tx.query_row("SELECT i.revision,b.content_json FROM field_definition f JOIN item i ON i.id=f.declaration_id JOIN item_body b ON b.item_id=i.id WHERE f.id=?1",[definition.id],|row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional()?;
         let (revision, appearance) = if let Some((revision, content)) = declaration {
             let content: Value = serde_json::from_str(&content)?;
             (

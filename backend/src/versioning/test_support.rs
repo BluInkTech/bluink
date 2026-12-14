@@ -1,27 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Test fixtures use the same canonical transactions as the application.
-use crate::store::{
-    self, Store, git,
-    io::{self, LockMode},
-    item, mutations,
-};
+use crate::store::{self, Store, git, io, item, mutations};
 use serde_json::{Value, json};
-use std::{
-    io::{Seek, Write},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 /// The production checkpoint under the history lease, with a fixed device.
 pub(crate) fn checkpoint(
     root: &Path,
     store: &Store,
     device_id: &str,
-    device_name: &str,
 ) -> super::Result<Option<git2::Oid>> {
     let repo = super::checkpoints::open(root)?;
-    let _lease = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+    let _lease = io::lock_file(&repo.path().join("bluink.lock"))
         .map_err(|error| super::failure(format!("{error:#}")))?;
-    super::checkpoints::checkpoint_locked(&repo, store, device_id, device_name)
+    super::checkpoints::checkpoint_locked(&repo, store, device_id)
 }
 
 /// The production named-version publication after a fixed-device checkpoint.
@@ -30,12 +22,11 @@ pub(crate) fn named_version(
     store: &Store,
     request: &super::model::NamedVersionRequest,
     device_id: &str,
-    device_name: &str,
 ) -> super::Result<super::model::NamedVersion> {
     let repo = super::checkpoints::open(root)?;
-    let _lease = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+    let _lease = io::lock_file(&repo.path().join("bluink.lock"))
         .map_err(|error| super::failure(format!("{error:#}")))?;
-    super::checkpoints::checkpoint_locked(&repo, store, device_id, device_name)?;
+    super::checkpoints::checkpoint_locked(&repo, store, device_id)?;
     super::checkpoints::name_head(&repo, store, request)
 }
 
@@ -73,10 +64,7 @@ pub(super) fn save(
     Ok(json!({"item":value}))
 }
 pub(super) fn asset(root: &Path, id: &str, name: &str, bytes: &[u8]) -> store::Result<()> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(bytes)?;
-    file.rewind()?;
-    let verified = super::checkpoints::install_asset(root, &mut file)
+    let verified = super::checkpoints::install_asset_bytes(root, bytes)
         .map_err(|error| store::Error::Invalid(error.to_string()))?;
     let path = crate::domain::project::identity::ItemId::try_from(id)
         .map_err(store::Error::Invalid)?
@@ -113,7 +101,7 @@ pub(super) fn asset_file(root: &Path, id: &str, name: &str) -> store::Result<Pat
     })?;
     let repo =
         super::checkpoints::open(root).map_err(|error| store::Error::Invalid(error.to_string()))?;
-    super::lfs::Pointer::from_identity(
+    super::local_assets::Identity::from_identity(
         &oid,
         u64::try_from(size).map_err(|_| store::Error::Invalid("Invalid asset size".into()))?,
     )

@@ -73,7 +73,7 @@ pub(super) fn destination(
         .canonical()?
         .read(|tx| {
             let observed: i64 = tx.query_row(
-                "SELECT generation FROM project_state WHERE singleton=1",
+                "SELECT content_generation FROM project_state WHERE singleton=1",
                 [],
                 |row| row.get(0),
             )?;

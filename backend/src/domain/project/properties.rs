@@ -108,8 +108,8 @@ impl Declaration {
 pub(crate) fn initialize(root: &Path) -> Result<(), MutationError> {
     if !root.join(crate::store::DATABASE_NAME).is_file() {
         let config = json!({"format":"bluink-project","formatVersion":super::config::PROJECT_FORMAT_VERSION,
-            "id":uuid::Uuid::now_v7().to_string(),"defaultWorkspaceId":uuid::Uuid::now_v7().to_string(),
-            "analytics":{"timezone":"UTC","eventRetentionDays":14}});
+            "id":uuid::Uuid::now_v7().to_string(),"startPage":{"kind":"dashboard","id":uuid::Uuid::now_v7().to_string()},
+            "analytics":{"timezone":"UTC"}});
         super::config::create_project_config(root, config).map_err(MutationError::internal)?;
     }
     Ok(())
@@ -279,7 +279,7 @@ fn valid_segment(segment: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
-/// A property a workspace setup relies on.
+/// A property a setup relies on.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SetupProperty {

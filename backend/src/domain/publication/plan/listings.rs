@@ -182,13 +182,14 @@ pub(crate) fn plan_listings(plan: &mut PublicationPlan) -> Result<(), String> {
                 size,
             )?;
         }
-        for (tag, ids) in by_tag {
+        for (id, ids) in by_tag {
+            let tag = plan.tag(&id).ok_or("Archive tag was not planned.")?;
             add_pages(
                 &mut listings,
                 &mut routes,
                 &collection.id,
-                &format!("{slug}/tag/{tag}"),
-                &format!("{} · {tag}", collection.title),
+                &format!("{slug}/tag/{}", tag.slug),
+                &format!("{} · {}", collection.title, tag.name),
                 &ids,
                 size,
             )?;

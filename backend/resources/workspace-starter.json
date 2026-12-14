@@ -1,160 +1,92 @@
 {
-  "query": {
-    "version": 1,
-    "clauses": [
-      {
-        "polarity": "required",
-        "predicate": {
-          "kind": "field",
-          "field": "type",
-          "operator": "match",
-          "value": "page"
-        }
-      },
-      {
-        "polarity": "required",
-        "predicate": {
-          "kind": "field",
-          "field": "state",
-          "operator": "match",
-          "value": "active"
-        }
-      }
-    ],
-    "sort": []
+  "folder": {
+    "title": "All notes",
+    "query": {
+      "version": 1,
+      "clauses": [],
+      "sort": []
+    }
   },
-  "widgets": [
+  "dashboards": [
     {
-      "id": "00000000-0000-7000-8000-000000000601",
-      "home": {
-        "span": 8
-      },
-      "config": {
-        "kind": "continue_writing",
-        "noteId": null
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000602",
-      "home": {
-        "span": 4
-      },
-      "config": {
-        "kind": "writing_goal"
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000603",
-      "home": {
-        "span": 8
-      },
-      "config": {
-        "kind": "recent_notes",
-        "count": 5,
-        "presentation": "list"
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000607",
-      "home": {
-        "span": 4
-      },
-      "config": {
-        "kind": "writing_activity",
-        "days": 30
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000604",
-      "home": {
-        "span": 8
-      },
-      "config": {
-        "kind": "pinned_notes",
-        "count": 5,
-        "presentation": "list"
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000605",
-      "home": {
-        "span": 4
-      },
-      "config": {
-        "kind": "tasks",
-        "status": "open",
-        "count": 5
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000606",
-      "home": {
-        "span": 12
-      },
-      "config": {
-        "kind": "writing_rhythm",
-        "days": 30
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000501",
-      "title": "Cards",
-      "topBar": true,
-      "home": {
-        "span": 12,
-        "height": "tall",
-        "hidden": true
-      },
-      "config": {
-        "kind": "layout",
-        "query": {
-          "version": 1,
-          "clauses": [],
-          "sort": []
+      "title": "Today",
+      "widgets": [
+        {
+          "title": "Getting started",
+          "config": {
+            "kind": "introduction",
+            "description": "Write with New note. A tag sorts a whole note; a folder gathers notes by their tags or properties, and its dashboards, like this one, show them in lists, boards, calendars and tasks. A label marks a single paragraph, to find it again across notes. The Library keeps snippets to reuse, templates to start notes from, and publications that make books and websites."
+          }
         },
-        "mode": "cards"
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000502",
-      "title": "Table",
-      "topBar": true,
-      "home": {
-        "span": 12,
-        "height": "tall",
-        "hidden": true
-      },
-      "config": {
-        "kind": "layout",
-        "query": {
-          "version": 1,
-          "clauses": [],
-          "sort": []
+        {
+          "config": {
+            "kind": "continue_writing",
+            "noteId": null
+          }
         },
-        "mode": "table"
-      }
-    },
-    {
-      "id": "00000000-0000-7000-8000-000000000503",
-      "title": "Board",
-      "topBar": true,
-      "home": {
-        "span": 12,
-        "height": "tall",
-        "hidden": true
-      },
-      "config": {
-        "kind": "layout",
-        "query": {
-          "version": 1,
-          "clauses": [],
-          "sort": []
+        {
+          "config": {
+            "kind": "tasks",
+            "count": 5,
+            "tabs": [
+              {
+                "title": "Open",
+                "status": "open",
+                "kind": "list"
+              }
+            ]
+          }
         },
-        "mode": "kanban",
-        "kanban": {
-          "groupBy": "meta.status"
+        {
+          "title": "Ways in",
+          "config": {
+            "kind": "links",
+            "links": [
+              {
+                "target": {
+                  "kind": "dashboard",
+                  "id": "writing"
+                }
+              }
+            ]
+          }
         }
-      }
+      ]
+    },
+    {
+      "key": "writing",
+      "title": "Writing",
+      "widgets": [
+        {
+          "config": {
+            "kind": "writing_goal"
+          }
+        },
+        {
+          "config": {
+            "kind": "writing_rhythm",
+            "days": 30
+          }
+        },
+        {
+          "config": {
+            "kind": "writing_activity",
+            "days": 30
+          }
+        },
+        {
+          "config": {
+            "kind": "writing_stats",
+            "stats": [
+              "words_today",
+              "streak",
+              "active_days",
+              "tasks_completed"
+            ],
+            "days": 30
+          }
+        }
+      ]
     }
   ]
 }

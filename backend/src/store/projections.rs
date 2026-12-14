@@ -6,7 +6,7 @@
 pub(crate) mod document;
 pub(crate) mod passages;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Transaction, params};
 use serde_json::Value;
@@ -19,7 +19,6 @@ use super::{Error, Result, item};
 
 pub(crate) struct Prepared {
     pub(crate) document: SearchDocument,
-    content_hash: String,
     words: i64,
     decision: Option<decisions::Record>,
     publication_targets: BTreeSet<String>,
@@ -33,10 +32,6 @@ impl Prepared {
             .as_str()
             .ok_or_else(|| Error::Invalid("Item has no ID.".to_owned()))?;
         let document = project_item(value, id).map_err(Error::Invalid)?;
-        let content_hash = value["analytics"]["current"]["contentHash"]
-            .as_str()
-            .ok_or_else(|| Error::Invalid("Item has no analyzed content hash.".to_owned()))?
-            .to_owned();
         let words = value["analytics"]["current"]["wordCount"]
             .as_i64()
             .filter(|words| *words >= 0)
@@ -48,7 +43,6 @@ impl Prepared {
         Ok(Self {
             snippet_search,
             document,
-            content_hash,
             words,
             decision,
             publication_targets: crate::domain::project::candidate::publication_targets(value),
@@ -56,19 +50,31 @@ impl Prepared {
     }
 
     pub(crate) fn install(&self, transaction: &Transaction<'_>, id: i64) -> Result<()> {
+        self.install_with_references(transaction, id, None)
+    }
+
+    pub(super) fn install_with_references(
+        &self,
+        transaction: &Transaction<'_>,
+        id: i64,
+        references: Option<&HashMap<String, i64>>,
+    ) -> Result<()> {
         let document = &self.document;
-        transaction.execute(
-            "INSERT INTO item_projection(item_id,preview,preview_image,analyzed_text_hash,word_count,export_facts_json,page_links_json)
-             VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(item_id) DO UPDATE SET preview=excluded.preview,
-             preview_image=excluded.preview_image,analyzed_text_hash=excluded.analyzed_text_hash,
-             word_count=excluded.word_count,export_facts_json=excluded.export_facts_json,page_links_json=excluded.page_links_json",
-            params![id,document.preview,document.preview_image,self.content_hash,self.words,document.export_facts,serde_json::to_string(&document.page_links)?],
+        transaction.prepare_cached(
+            "INSERT INTO item_projection(item_id,preview,preview_image,analyzed_text_hash,word_count,export_facts_json,page_links_json,snippet_search_text)
+             VALUES (?1,?2,?3,'',?4,?5,?6,?7) ON CONFLICT(item_id) DO UPDATE SET preview=excluded.preview,
+             preview_image=excluded.preview_image,
+             word_count=excluded.word_count,export_facts_json=excluded.export_facts_json,page_links_json=excluded.page_links_json,
+             snippet_search_text=excluded.snippet_search_text",
+        )?.execute(
+            params![id,document.preview,document.preview_image,self.words,document.export_facts,serde_json::to_string(&document.page_links)?,self.snippet_search],
         )?;
-        relationships(transaction, id, document)?;
-        transaction.execute(
-            "DELETE FROM relation WHERE source_id=?1 AND kind='publication_member'",
-            [id],
-        )?;
+        relationships(transaction, id, document, references)?;
+        transaction
+            .prepare_cached(
+                "DELETE FROM relation WHERE source_id=?1 AND kind='publication_member'",
+            )?
+            .execute([id])?;
         for target in &self.publication_targets {
             edge(
                 transaction,
@@ -79,41 +85,69 @@ impl Prepared {
         }
         passages(transaction, id, document)?;
         task(transaction, id, document)?;
-        install_snippet(transaction, id, self.snippet_search.as_deref())?;
-        decision(transaction, id, document, self.decision.as_ref())?;
+        if let Some(record) = &self.decision {
+            decision(transaction, id, record)?;
+        }
         Ok(())
     }
 }
 
-fn relationships(transaction: &Transaction<'_>, id: i64, document: &SearchDocument) -> Result<()> {
-    document_edges(
-        transaction,
-        id,
-        &document.labels,
-        &document.reference_targets,
-        &document.snippet_citation_targets,
-        &document.snippet_embed_targets,
+fn relationships(
+    transaction: &Transaction<'_>,
+    id: i64,
+    document: &SearchDocument,
+    references: Option<&HashMap<String, i64>>,
+) -> Result<()> {
+    transaction.prepare_cached(
+        "DELETE FROM relation WHERE source_id=?1 AND kind IN ('label','reference','snippet_citation','snippet_embed','task_owner','dashboard_folder')",
+    )?.execute([id])?;
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO relation(source_id,kind,target_id) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
     )?;
-    transaction.execute(
-        "DELETE FROM relation WHERE source_id=?1 AND kind='task_owner'",
-        [id],
-    )?;
+    for (kind, values, named) in [
+        ("label", &document.labels, Some("label")),
+        ("reference", &document.reference_targets, None),
+        (
+            "snippet_citation",
+            &document.snippet_citation_targets,
+            Some("snippet"),
+        ),
+        (
+            "snippet_embed",
+            &document.snippet_embed_targets,
+            Some("snippet"),
+        ),
+    ] {
+        for value in values {
+            let target = if let Some(named) = named {
+                item::identity(
+                    transaction,
+                    &named_items::id(named, value),
+                    Some((named, value)),
+                )?
+            } else if let Some(&target) = references.and_then(|ids| ids.get(value)) {
+                target
+            } else {
+                item::identity(transaction, value, None)?
+            };
+            insert.execute(params![id, kind, target])?;
+        }
+    }
     if let Some(task) = &document.task {
-        edge(
-            transaction,
-            id,
-            "task_owner",
-            item::identity(transaction, &task.note_id, None)?,
-        )?;
+        let target = item::identity(transaction, &task.note_id, None)?;
+        insert.execute(params![id, "task_owner", target])?;
+    }
+    if let Some(folder) = &document.folder {
+        let target = item::identity(transaction, folder, None)?;
+        insert.execute(params![id, "dashboard_folder", target])?;
     }
     Ok(())
 }
 
 fn edge(transaction: &Transaction<'_>, source: i64, kind: &str, target: i64) -> Result<()> {
-    transaction.execute(
-        "INSERT INTO relation(source_id,kind,target_id) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
-        params![source, kind, target],
-    )?;
+    transaction
+        .prepare_cached("INSERT INTO relation(source_id,kind,target_id) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING")?
+        .execute(params![source, kind, target])?;
     Ok(())
 }
 
@@ -138,11 +172,8 @@ fn task(transaction: &Transaction<'_>, id: i64, document: &SearchDocument) -> Re
             .due_date
             .as_deref()
             .map(|date| {
-                chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                    .map(|date| {
-                        date.signed_duration_since(chrono::DateTime::UNIX_EPOCH.date_naive())
-                            .num_days()
-                    })
+                jiff::civil::Date::strptime("%Y-%m-%d", date)
+                    .map(crate::time::epoch_days)
                     .map_err(|error| Error::Invalid(error.to_string()))
             })
             .transpose()?;
@@ -151,80 +182,40 @@ fn task(transaction: &Transaction<'_>, id: i64, document: &SearchDocument) -> Re
     Ok(())
 }
 
-fn decision(
-    transaction: &Transaction<'_>,
-    id: i64,
-    document: &SearchDocument,
-    record: Option<&decisions::Record>,
-) -> Result<()> {
-    transaction.execute("DELETE FROM decision_projection WHERE item_id=?1", [id])?;
-    if let Some(record) = record {
-        let kind = match record.proposal {
-            Proposal::Item(_) => "item",
-            Proposal::Group(_) => "group",
-            Proposal::File(_) => "file",
-            Proposal::Resolution(_) => "resolution",
-        };
-        transaction.execute("INSERT INTO decision_projection(item_id,kind,target_key,resolved,created_ms) VALUES (?1,?2,?3,?4,?5)",params![id,kind,record.proposal.target(),record.resolution.is_some(),parse_instant(&document.created_at)?])?;
-        if record.resolution.is_none() {
-            let mut targets = BTreeSet::from([record.proposal.target()]);
-            if let Proposal::Group(group) = &record.proposal {
-                targets.extend(
-                    group
-                        .provisional
-                        .iter()
-                        .map(|field| field.field.item.as_str()),
-                );
-            }
-            for target in targets {
-                if crate::domain::project::identity::is_item_id(target) {
-                    let target = item::identity(transaction, target, None)?;
-                    transaction.execute(
-                        "INSERT INTO decision_target(decision_id,target_id) VALUES (?1,?2)",
-                        params![id, target],
-                    )?;
-                }
-            }
+fn decision(transaction: &Transaction<'_>, id: i64, record: &decisions::Record) -> Result<()> {
+    transaction.execute(
+        "DELETE FROM relation WHERE source_id=?1 AND kind='decision_target'",
+        [id],
+    )?;
+    transaction.execute("DELETE FROM open_decision WHERE item_id=?1", [id])?;
+    if record.resolution.is_some() {
+        return Ok(());
+    }
+    transaction.execute("INSERT INTO open_decision(item_id) VALUES (?1)", [id])?;
+    let mut targets = BTreeSet::from([record.proposal.target()]);
+    if let Proposal::Group(group) = &record.proposal {
+        targets.extend(
+            group
+                .provisional
+                .iter()
+                .map(|field| field.field.item.as_str()),
+        );
+    }
+    for target in targets {
+        if crate::domain::project::identity::is_item_id(target) {
+            edge(
+                transaction,
+                id,
+                "decision_target",
+                item::identity(transaction, target, None)?,
+            )?;
         }
     }
     Ok(())
 }
 
 fn parse_instant(value: &str) -> Result<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|value| value.timestamp_millis())
-        .map_err(|error| Error::Invalid(error.to_string()))
-}
-
-pub(super) fn document_edges(
-    transaction: &Transaction<'_>,
-    id: i64,
-    labels: &[String],
-    references: &[String],
-    citations: &[String],
-    embeds: &[String],
-) -> Result<()> {
-    transaction.execute("DELETE FROM relation WHERE source_id=?1 AND kind IN ('label','reference','snippet_citation','snippet_embed')",[id])?;
-    for (kind, values, named) in [
-        ("label", labels, Some("label")),
-        ("reference", references, None),
-        ("snippet_citation", citations, Some("snippet")),
-        ("snippet_embed", embeds, Some("snippet")),
-    ] {
-        for value in values {
-            let target = if let Some(named) = named {
-                item::identity(
-                    transaction,
-                    &named_items::id(named, value),
-                    Some((named, value)),
-                )?
-            } else {
-                item::identity(transaction, value, None)?
-            };
-            edge(transaction, id, kind, target)?;
-        }
-    }
-    Ok(())
+    crate::time::parse_instant_millis(value).map_err(Error::Invalid)
 }
 
 pub(super) fn write_passage(
@@ -261,13 +252,4 @@ fn snippet_search_text(record: &Value) -> String {
         .collect::<String>()
         .to_lowercase()
         .replace('\n', " ")
-}
-
-fn install_snippet(tx: &Transaction<'_>, id: i64, text: Option<&str>) -> Result<()> {
-    if let Some(text) = text {
-        tx.execute("INSERT INTO snippet_projection(item_id,search_text) VALUES (?1,?2) ON CONFLICT(item_id) DO UPDATE SET search_text=excluded.search_text",params![id,text])?;
-    } else {
-        tx.execute("DELETE FROM snippet_projection WHERE item_id=?1", [id])?;
-    }
-    Ok(())
 }

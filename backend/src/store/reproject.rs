@@ -4,51 +4,32 @@
 //! Offline repair of disposable projections from the same sources as ordinary
 //! writes. The caller publishes the new projector version in this transaction.
 
-use super::{Error, Result, block_facts::Facts, body, changes, fields, fts, item, projections};
+use super::{Error, Result, body, changes, fields, fts, item, projections};
 #[cfg(test)]
 use crate::structured_query::fixtures::{criteria, greater_than};
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
 pub(crate) fn rebuild(tx: &Transaction<'_>) -> Result<()> {
-    // Tags and pins are authored edges. Every other relationship comes from
-    // an item's content. Child rows (tokens, passage labels, decision targets)
+    super::query::rebuild_page_counts(tx)?;
+    // Tags are authored edges. Every other relationship comes from
+    // an item's content. Child rows (tokens and passage labels)
     // are removed by the same foreign keys used during ordinary edits.
     tx.execute_batch(
-        "DELETE FROM relation WHERE kind NOT IN ('tag','pin');
+        "DELETE FROM relation WHERE kind<>'tag';
          DELETE FROM item_projection;
          DELETE FROM passage;
-         DELETE FROM snippet_projection;
          DELETE FROM task_projection;
-         DELETE FROM decision_projection;
+         DELETE FROM open_decision;
          DELETE FROM field_presence;
          DELETE FROM field_option;
          DELETE FROM field_definition;
-         DELETE FROM block_fact;
          INSERT INTO item_fts(item_fts) VALUES ('delete-all');",
     )?;
     visit(
         tx,
-        "SELECT id FROM block WHERE id>?1 ORDER BY id LIMIT 128",
-        |id| {
-            let json: String = tx
-                .prepare_cached("SELECT document_json FROM block WHERE id=?1")?
-                .query_row([id], |row| row.get(0))?;
-            let facts = Facts::new(&serde_json::from_str(&json)?);
-            tx.prepare_cached("INSERT INTO block_fact(block_id,facts_json) VALUES (?1,?2)")?
-                .execute(params![id, serde_json::to_string(&facts)?])?;
-            Ok(())
-        },
-    )?;
-    visit(
-        tx,
         "SELECT id FROM item WHERE type='property' AND state='active' AND id>?1 ORDER BY id LIMIT 128",
-        |id| {
-            let body_id = tx
-                .prepare_cached("SELECT body_id FROM item WHERE id=?1")?
-                .query_row([id], |row| row.get(0))?;
-            fields::declare(tx, id, &body::read(tx, body_id)?)
-        },
+        |id| fields::declare(tx, id, &body::read(tx, id)?),
     )?;
     visit(
         tx,
@@ -83,14 +64,14 @@ fn visit(
 }
 
 fn project(tx: &Transaction<'_>, id: i64) -> Result<()> {
-    let (header, body): (String, i64) = tx
-        .prepare_cached("SELECT header_json,body_id FROM item WHERE id=?1")?
-        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let header: String = tx
+        .prepare_cached("SELECT header_json FROM item WHERE id=?1")?
+        .query_row([id], |row| row.get(0))?;
     let header: Value = serde_json::from_str(&header)?;
     let (title, created, modified) = item::header_keys(&header)?;
     tx.prepare_cached("UPDATE item SET title_sort=?2,created_ms=?3,modified_ms=?4 WHERE id=?1")?
         .execute(params![id, title, created, modified])?;
-    let value = item::assemble(tx, header, body, &item::memberships(tx, id)?, true)?;
+    let value = item::assemble(tx, header, id, true)?;
     let metadata = value["meta"]
         .as_object()
         .ok_or_else(|| Error::Invalid("Item has no metadata.".into()))?;
@@ -116,12 +97,11 @@ mod tests {
     /// stable UUIDs/field keys rather than disposable dictionary row IDs.
     fn snapshot(tx: &Transaction<'_>) -> Result<Vec<Vec<String>>> {
         [
-            "SELECT json_array(id,header_json,body_id,title_sort,created_ms,modified_ms) FROM item ORDER BY id",
-            "SELECT json_array(id,content_json,hex(block_ids)) FROM body ORDER BY id",
-            "SELECT json_array(revision_uuid,body_id,header_json,memberships_json) FROM revision ORDER BY revision_uuid",
-            "SELECT json_array(block_id,facts_json) FROM block_fact ORDER BY block_id",
+            "SELECT json_array(id,header_json,title_sort,created_ms,modified_ms) FROM item ORDER BY id",
+            "SELECT json_array(item_id,content_json,content_sha256) FROM item_body ORDER BY item_id",
+            "SELECT json_array(item_id,revision_uuid,header_sha256,content_sha256) FROM revision_hash ORDER BY 1",
             "SELECT json_array(kind,source_id,target_id) FROM relation ORDER BY 1",
-            "SELECT json_array(item_id,preview,word_count,export_facts_json,page_links_json) FROM item_projection ORDER BY item_id",
+            "SELECT json_array(item_id,preview,word_count,export_facts_json,page_links_json,snippet_search_text) FROM item_projection ORDER BY item_id",
             "SELECT json_array(item_id,position,text,fragment_json) FROM passage ORDER BY item_id,position",
             "SELECT json_array(item_id,block_id,label_id) FROM passage_label ORDER BY 1",
             "SELECT json_array(f.key,v.item_id,v.text_value,v.number_value,v.time_value) FROM field_value v JOIN field_definition f ON f.id=v.field_id ORDER BY 1",
@@ -138,8 +118,14 @@ mod tests {
         let store = Store::create(directory.path(), uuid::Uuid::now_v7()).unwrap();
         let declaration = assemble_item(&json!({"id":named_items::id("property","stage"),"meta":{"type":"property","title":"Stage"},"content":{"key":"stage","valueType":"select","options":["review","draft"]}}),None,"UTC").unwrap();
         // Cross a batch boundary, then retain a block that only an old revision uses.
-        let blocks = (0..130).map(|i| json!({"type":"paragraph","attrs":{"id":format!("block-{i}"),"labels":["quote"]},"content":[{"type":"text","text":format!("Chapter {i}")}]})).collect::<Vec<_>>();
-        let page = assemble_item(&json!({"meta":{"type":"page","title":"A page","stage":"draft"},"tags":["research"],"content":{"document":{"type":"doc","content":blocks}}}),None,"UTC").unwrap();
+        let blocks = (0..130).map(|i| json!({"type":"paragraph","attrs":{"id":format!("block-{i}"),"labels":["quote"]},"content":[{"type":"text","text":format!("Chapter {i} with Ada Lovelace")}]})).collect::<Vec<_>>();
+        let tag = assemble_item(
+            &json!({"meta":{"type":"tag"},"content":{"name":"Research"}}),
+            None,
+            "UTC",
+        )
+        .unwrap();
+        let page = assemble_item(&json!({"meta":{"type":"page","title":"A page","stage":"draft"},"content":{"document":{"type":"doc","content":blocks}}}),None,"UTC").unwrap();
         let mut content = page["content"].clone();
         content["document"]["content"][0]["content"][0]["text"] = json!("Revised chapter");
         let archived = assemble_item(
@@ -148,13 +134,20 @@ mod tests {
             "UTC",
         )
         .unwrap();
-        let records = [declaration, page.clone()]
+        let tagged = (
+            page["id"].as_str().unwrap().to_owned(),
+            tag["id"].as_str().unwrap().to_owned(),
+        );
+        let records = [declaration, tag, page.clone()]
             .into_iter()
             .map(|v| PreparedChange::new(v, None))
             .collect::<Result<Vec<_>>>()
             .unwrap();
         store
-            .write(move |tx| mutations::apply(tx, &records, &[], Some("2026-11-01")))
+            .write(move |tx| {
+                mutations::apply(tx, &records, &[], Some("2026-11-01"))?;
+                crate::store::edges::put_tags(tx, &tagged.0, &[&tagged.1])
+            })
             .unwrap();
         let updated = PreparedChange::new(
             archived,
@@ -168,7 +161,7 @@ mod tests {
         store
             .write(|tx| {
                 tx.execute_batch(
-                    "DELETE FROM block_fact; DELETE FROM item_projection; DELETE FROM field_option;
+                    "DELETE FROM item_projection; DELETE FROM field_option;
                 DELETE FROM passage; DELETE FROM relation WHERE kind='label';
                 UPDATE item SET title_sort='',created_ms=0,modified_ms=0;
                 INSERT INTO item_fts(item_fts) VALUES ('delete-all')",
@@ -243,9 +236,7 @@ mod tests {
                         content: false,
                         limit: 10,
                         offset: 0,
-                        pin_scope: None,
-                        prioritize_pins: false,
-                        timezone: chrono_tz::UTC,
+                        timezone: jiff::tz::TimeZone::UTC,
                     },
                 )
             };

@@ -3,7 +3,7 @@
 
 //! First creation publishes a complete database, never a half-seeded project.
 use super::{DATABASE_NAME, Error, Result, Store, git, mutations};
-use crate::domain::project::{config, named_items, workspace};
+use crate::domain::project::{config, folders, named_items};
 use crate::store::io;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -15,13 +15,22 @@ pub(crate) fn open_or_create(
     timezone: &str,
     template: &Value,
 ) -> Result<(Arc<Store>, Value)> {
-    timezone
-        .parse::<chrono_tz::Tz>()
-        .map_err(|error| Error::Invalid(error.to_string()))?;
+    open_or_create_as(root, timezone, template, None)
+}
+
+/// Like [`open_or_create`], giving a new project the identity its caller
+/// already recorded, so an interrupted creation resumes the same project.
+pub(crate) fn open_or_create_as(
+    root: &Path,
+    timezone: &str,
+    template: &Value,
+    project_id: Option<Uuid>,
+) -> Result<(Arc<Store>, Value)> {
+    crate::time::project_timezone(timezone).map_err(Error::Invalid)?;
     let root = super::location::validate(root)?;
     std::fs::create_dir_all(&root)?;
     // This cross-process lock protects publication only; ordinary writes use SQLite.
-    let _initialization = io::lock_file(&root.join(".project-init.lock"), io::LockMode::Exclusive)
+    let _initialization = io::lock_file(&root.join(".project-init.lock"))
         .map_err(|error| Error::Invalid(format!("{error:#}")))?;
     if root.join(DATABASE_NAME).try_exists()? {
         let store = Store::shared(&root)?;
@@ -31,10 +40,9 @@ pub(crate) fn open_or_create(
     if root.join("bluink.json").try_exists()? {
         return Err(Error::Invalid("This is a portable project folder. Import it into a new local project before opening it.".to_owned()));
     }
-    let project_id = Uuid::now_v7();
-    let workspace_id = Uuid::now_v7().to_string();
-    let config = json!({"format":"bluink-project","formatVersion":config::PROJECT_FORMAT_VERSION,"id":project_id.to_string(),"defaultWorkspaceId":workspace_id,"analytics":{"timezone":timezone,"eventRetentionDays":14}});
-    let changes = initial_items(&workspace_id, timezone, template)?;
+    let project_id = project_id.unwrap_or_else(Uuid::now_v7);
+    let (start, changes) = initial_items(timezone, template)?;
+    let config = json!({"format":"bluink-project","formatVersion":config::PROJECT_FORMAT_VERSION,"id":project_id.to_string(),"startPage":start,"analytics":{"timezone":timezone}});
     let stage = tempfile::Builder::new()
         .prefix(".initializing-")
         .tempdir_in(&root)?;
@@ -57,11 +65,13 @@ pub(crate) fn open_or_create(
     Ok((Store::shared(&root)?, config))
 }
 
+/// The default properties, All notes and the starter's dashboards inside
+/// it, opening on the first. Returns the start page: that first dashboard,
+/// Today, or All notes when the starter has none.
 fn initial_items(
-    workspace_id: &str,
     timezone: &str,
     template: &Value,
-) -> Result<Vec<mutations::PreparedChange>> {
+) -> Result<(config::StartPage, Vec<mutations::PreparedChange>)> {
     let mut values = Vec::new();
     for mut property in config::default_user_properties() {
         let key = property["key"]
@@ -73,11 +83,33 @@ fn initial_items(
         }
         values.push(crate::store::commands::assemble_item(&json!({"id":named_items::id("property",&key),"meta":{"type":"property","title":key},"content":property}),None,timezone).map_err(Error::Invalid)?);
     }
-    values.push(crate::store::commands::assemble_item(&json!({"id":workspace_id,"meta":{"type":"workspace","title":"All notes"},"content":crate::store::commands::with_authoring_values(|values| workspace::instantiate(template, values)).map_err(Error::Invalid)?}),None,timezone).map_err(Error::Invalid)?);
-    values
-        .into_iter()
-        .map(|value| mutations::PreparedChange::new(value, None))
-        .collect()
+    let spec = folders::StarterSpec::parse(template).map_err(Error::Invalid)?;
+    let (folder, dashboards) = crate::store::commands::with_authoring_values(|values| {
+        let position = crate::domain::project::position::between(None, None)?;
+        spec.instantiate(&position, timezone, values)
+    })
+    .map_err(Error::Invalid)?;
+    let (kind, id) = dashboards.first().map_or(
+        (config::StartPageKind::Folder, &folder["id"]),
+        |dashboard| (config::StartPageKind::Dashboard, &dashboard["id"]),
+    );
+    let start = config::StartPage {
+        kind,
+        id: id
+            .as_str()
+            .ok_or_else(|| Error::Invalid("The starter's records have no ID.".to_owned()))?
+            .to_owned(),
+    };
+
+    values.push(folder);
+    values.extend(dashboards);
+    Ok((
+        start,
+        values
+            .into_iter()
+            .map(|value| mutations::PreparedChange::new(value, None))
+            .collect::<Result<_>>()?,
+    ))
 }
 
 pub(crate) fn read_config(transaction: &rusqlite::Transaction<'_>) -> Result<Value> {
@@ -96,6 +128,34 @@ pub(crate) fn read_config(transaction: &rusqlite::Transaction<'_>) -> Result<Val
 }
 
 /// Call only while an unpublished database or quiesced project has no writers.
+/// Make `timezone`, a valid IANA name, the project's time zone: the zone
+/// that decides which day a change counts for. It is versioned with the
+/// project in `bluink.json`.
+pub(crate) fn set_timezone(store: &Store, timezone: String) -> Result<()> {
+    crate::time::project_timezone(&timezone).map_err(Error::Invalid)?;
+    store.write(move |tx| {
+        let mut config = read_config(tx)?;
+        if config["analytics"]["timezone"].as_str() == Some(timezone.as_str()) {
+            return Ok(());
+        }
+        config["analytics"]["timezone"] = Value::String(timezone);
+        let generation = tx.query_row(
+            "SELECT content_generation FROM project_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        super::portable::PreparedDelta::new(
+            Vec::new(),
+            Vec::new(),
+            vec![("bluink.json".to_owned(), Some(config))],
+            Vec::new(),
+            Vec::new(),
+        )?
+        .apply(tx, generation)?;
+        Ok(())
+    })
+}
+
 pub(crate) fn checkpoint(store: &Store) -> Result<()> {
     let connection =
         Connection::open_with_flags(store.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;

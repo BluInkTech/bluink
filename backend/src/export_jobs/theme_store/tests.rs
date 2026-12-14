@@ -172,6 +172,7 @@ fn saved_and_archived_publications_guard_deletion_without_search() {
         Vec::new(),
         vec![(format!("themes/{id}/manifest.json"), None)],
         Vec::new(),
+        Vec::new(),
     )
     .unwrap();
     let error = crate::store::Store::shared(root.path())

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct Timings {
     pub(crate) admission: Duration,
     pub(crate) sqlite_queue: Duration,
+    /// Waiting for one of the store's request readers to come free.
+    pub(crate) sqlite_reader: Duration,
     pub(crate) sqlite_begin: Duration,
     pub(crate) storage_lock: Duration,
     pub(crate) sqlite_write: Duration,
@@ -38,6 +40,13 @@ pub(crate) fn sqlite_write(queue: Duration, begin: Duration, hold: Duration) {
         timings.sqlite_queue += queue;
         timings.sqlite_begin += begin;
         timings.sqlite_write += hold;
+        CURRENT.set(Some(timings));
+    }
+}
+
+pub(crate) fn sqlite_reader(wait: Duration) {
+    if let Some(mut timings) = CURRENT.get() {
+        timings.sqlite_reader += wait;
         CURRENT.set(Some(timings));
     }
 }

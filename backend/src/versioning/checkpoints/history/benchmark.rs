@@ -22,7 +22,7 @@ fn seed(store: &Store) -> Value {
         tx.execute("UPDATE project_state SET generation=1",[])?;
         git::mark_item_dirty(tx,saved["id"].as_str().unwrap(),saved["revision"].as_str().unwrap(),1)?;
         let project:String=tx.query_row("SELECT project_uuid FROM project_state",[],|row|row.get(0))?;
-        git::put_record(tx,"bluink.json",&json!({"format":"bluink-project","formatVersion":20,"id":project,"defaultWorkspaceId":Uuid::now_v7().to_string(),"analytics":{"timezone":"UTC","eventRetentionDays":14}}),&Uuid::now_v7().to_string(),1)
+        git::put_record(tx,"bluink.json",&json!({"format":"bluink-project","formatVersion":20,"id":project,"startPage":{"kind":"dashboard","id":Uuid::now_v7().to_string()},"analytics":{"timezone":"UTC"}}),&Uuid::now_v7().to_string(),1)
     }).unwrap();
     value
 }
@@ -111,9 +111,13 @@ fn build_history(root: &Path, store: &Store) -> (Repository, Oid, Value, f64) {
     let mut other = target.clone();
     other["id"] = json!(Uuid::now_v7().to_string());
     checkpoints::initialize(root).unwrap();
-    let mut head = crate::versioning::test_support::checkpoint(root, store, "fixture", "Fixture")
-        .unwrap()
-        .unwrap();
+    let mut head = crate::versioning::test_support::checkpoint(
+        root,
+        store,
+        "00000000-0000-7000-8000-000000000001",
+    )
+    .unwrap()
+    .unwrap();
     let repo = checkpoints::open(root).unwrap();
     // Fixture construction only: durability is not part of history-query timing.
     repo.config()

@@ -142,15 +142,14 @@ impl Package {
         // Reproducible export proofs use the same conventional clock override
         // as PDF export. Ordinary exports record their actual generation time.
         let modified = match std::env::var("SOURCE_DATE_EPOCH") {
-            Ok(value) => chrono::DateTime::from_timestamp(
+            Ok(value) => jiff::Timestamp::from_second(
                 value.parse().map_err(|_| "Invalid SOURCE_DATE_EPOCH")?,
-                0,
             )
-            .ok_or("SOURCE_DATE_EPOCH is out of range")?,
-            Err(std::env::VarError::NotPresent) => chrono::Utc::now(),
+            .map_err(|_| "SOURCE_DATE_EPOCH is out of range")?,
+            Err(std::env::VarError::NotPresent) => jiff::Timestamp::now(),
             Err(_) => return Err("Invalid SOURCE_DATE_EPOCH".into()),
         };
-        xml.text(&modified.format("%Y-%m-%dT%H:%M:%SZ").to_string())?;
+        xml.text(&crate::time::format_seconds(modified))?;
         xml.end()?;
         xml.end()?;
         xml.start("manifest", &[])?;

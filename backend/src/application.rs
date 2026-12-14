@@ -16,19 +16,24 @@ mod tests;
 
 mod clock;
 pub(crate) mod collections;
+mod connections;
+pub(crate) mod dashboards;
 pub(crate) mod error;
+pub(crate) mod folders;
 pub(crate) mod item_reads;
 pub(crate) mod item_writes;
+mod maps;
 pub(crate) mod operations;
 mod query_documents;
 pub(crate) mod request;
 mod settings;
 mod setups;
 pub(crate) mod snippets;
+mod tag_tidying;
 mod themes;
 
 use self::error::{ApplicationError, Result, internal_error, internal_message};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -39,12 +44,15 @@ use std::{
 };
 
 pub(crate) const OPENING_DATABASE: &str = "Opening project database";
+/// Shown while a folder without a database becomes a new project.
+pub(crate) const CREATING_PROJECT: &str = "Creating project";
 
 #[derive(Clone)]
 pub(crate) struct ApplicationOptions {
     pub(crate) project_root: String,
-    /// Packaged, UI-authored workspace starter JSON.
-    pub(crate) workspace_template_path: String,
+    /// Packaged, UI-authored starter JSON: All notes and the dashboards
+    /// inside it, the first its default.
+    pub(crate) starter_path: String,
     pub(crate) timezone: Option<String>,
     pub(crate) public_dir: Option<String>,
     /// Per-user local state, including this device's Git identity.
@@ -68,7 +76,7 @@ pub(crate) struct Application {
     pub(crate) options: ApplicationOptions,
     root: PathBuf,
     timezone: String,
-    workspace_template: Value,
+    starter: Value,
     state: Mutex<State>,
     lifecycle: Mutex<()>,
     operations: RwLock<()>,
@@ -77,6 +85,8 @@ pub(crate) struct Application {
     history: std::sync::Arc<crate::versioning::History>,
     history_session: Mutex<Option<crate::versioning::HistorySession>>,
     automatic_sync: Mutex<Option<automatic_sync::Worker>>,
+    /// The identity a project created by this application takes.
+    new_project_id: std::sync::OnceLock<uuid::Uuid>,
 }
 
 impl Application {
@@ -98,7 +108,7 @@ impl Application {
             ))
     }
 
-    pub(crate) fn project_timezone(&self) -> Result<chrono_tz::Tz> {
+    pub(crate) fn project_timezone(&self) -> Result<jiff::tz::TimeZone> {
         let config = self.database()?.read(crate::store::project::read_config)?;
         clock::timezone(
             config["analytics"]["timezone"]
@@ -117,21 +127,20 @@ impl Application {
         let timezone = options
             .timezone
             .clone()
-            .unwrap_or_else(|| iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_owned()));
+            .unwrap_or_else(crate::time::system_timezone_name);
         clock::timezone(&timezone)?;
-        let workspace_template: Value = serde_json::from_slice(
-            &std::fs::read(&options.workspace_template_path).map_err(internal_error)?,
-        )
-        .map_err(internal_message)?;
-        crate::domain::project::workspace::validate_content(&workspace_template)
-            .map_err(internal_message)?;
+        let starter: Value =
+            serde_json::from_slice(&std::fs::read(&options.starter_path).map_err(internal_error)?)
+                .map_err(internal_message)?;
+        crate::domain::project::folders::StarterSpec::parse(&starter).map_err(internal_message)?;
         crate::versioning::log_build_info();
         Ok(Self {
             history: crate::versioning::History::register(&root, options.user_data_dir.as_deref())
                 .map_err(internal_error)?,
             history_session: Mutex::new(None),
             automatic_sync: Mutex::new(None),
-            workspace_template,
+            new_project_id: std::sync::OnceLock::new(),
+            starter,
             options,
             root,
             timezone,
@@ -159,6 +168,14 @@ impl Application {
         self.stopping.store(true, Ordering::Release);
     }
 
+    pub(crate) fn exchange_on_close(&self) {
+        if self.state().is_ok_and(|state| state.ready)
+            && let Err(error) = self.history.push_on_close()
+        {
+            tracing::warn!(operation = "sync.close", %error, "Close upload did not finish");
+        }
+    }
+
     pub(crate) fn check_running(&self) -> Result<()> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(ApplicationError::ShuttingDown);
@@ -183,6 +200,19 @@ impl Application {
         Ok(guard)
     }
 
+    /// Create the project with an identity chosen in advance, or open it
+    /// when an earlier, interrupted attempt already created it.
+    pub(crate) fn initialize_as_sync(&self, project_id: uuid::Uuid) -> Result<()> {
+        if self.new_project_id.set(project_id).is_err()
+            && self.new_project_id.get() != Some(&project_id)
+        {
+            return Err(error::invalid_request(
+                "This application already creates a different project.",
+            ));
+        }
+        self.initialize_sync()
+    }
+
     pub(crate) fn initialize_sync(&self) -> Result<()> {
         let _span = tracing::info_span!("application.initialize").entered();
         let _lifecycle = self
@@ -205,12 +235,44 @@ impl Application {
         }
         result
     }
+    /// A server warms what its first page reads while the browser loads it,
+    /// so the first requests find it in memory rather than on the disk.
+    pub(crate) fn start_warming(&self) -> Result<()> {
+        let store = std::sync::Arc::downgrade(&self.database()?);
+        std::thread::Builder::new()
+            .name("bluink-warm".into())
+            .spawn(move || {
+                let Some(store) = store.upgrade() else { return };
+                let started = std::time::Instant::now();
+                match store.warm() {
+                    Ok(()) => tracing::debug!(
+                        operation = "store.warm",
+                        duration_ms = started.elapsed().as_millis(),
+                        "Project warmed for the first page"
+                    ),
+                    // Only speed is lost: the first requests read the disk themselves.
+                    Err(error) => tracing::warn!(
+                        operation = "store.warm",
+                        %error,
+                        "Project could not be warmed"
+                    ),
+                }
+            })
+            .map_err(internal_error)?;
+        Ok(())
+    }
+
     fn open_sync(&self) -> Result<()> {
-        self.state()?.phase = OPENING_DATABASE;
-        let (database, config) = crate::store::project::open_or_create(
+        self.state()?.phase = if self.root.join(crate::store::DATABASE_NAME).exists() {
+            OPENING_DATABASE
+        } else {
+            CREATING_PROJECT
+        };
+        let (database, config) = crate::store::project::open_or_create_as(
             &self.root,
             &self.timezone,
-            &self.workspace_template,
+            &self.starter,
+            self.new_project_id.get().copied(),
         )?;
         let zone = config["analytics"]["timezone"]
             .as_str()
@@ -251,16 +313,26 @@ impl Application {
     }
     pub(crate) fn status(&self) -> Result<Value> {
         let state = self.state()?;
+        // A schema upgrade reports its own steps while the project opens.
+        let phase = if state.ready || state.error.is_some() {
+            None
+        } else {
+            crate::store::migrations::progress(&self.root)
+        }
+        .unwrap_or(state.phase);
         Ok(json!({
             "ready": state.ready,
             "stopping": self.stopping.load(Ordering::Acquire),
-            "phase": state.phase,
+            "phase": phase,
             "progress": state.history_files.map(|(processed,total)| json!({"processed":processed,"total":total})),
             "error": state.error,
         }))
     }
     pub(crate) fn activity_date(&self) -> Result<String> {
-        Ok(clock::activity_date(Utc::now(), self.project_timezone()?))
+        Ok(clock::activity_date(
+            Timestamp::now(),
+            &self.project_timezone()?,
+        ))
     }
 
     pub(crate) fn cancel_owned_sync(&self) {

@@ -33,6 +33,14 @@ pub(crate) struct TaskRecord {
     pub(crate) text: String,
     pub(crate) created_at: String,
     pub(crate) completed_at: Option<String>,
+    /// The task's own note, in plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) notes: Option<String>,
+    /// The steps that make up the task, each done or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) checklist: Option<Vec<crate::domain::project::types::TaskChecklistItem>>,
     pub(crate) due_date: Option<String>,
     pub(crate) modified_at: String,
     /// The task's own property values, such as a context or a start date.
@@ -114,6 +122,8 @@ pub(crate) struct SnippetResults {
 pub(crate) struct SnippetUsage {
     note_id: String,
     note_title: String,
+    /// The note is archived: it still holds the snippet, so it can be restored whole.
+    archived: bool,
     revision: String,
     occurrences: Vec<SnippetOccurrence>,
 }

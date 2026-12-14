@@ -12,6 +12,9 @@ use std::{collections::BTreeSet, fs, io::Write, path::Path};
 
 const OBJECT_LIMIT: usize = 1_000;
 const BYTE_LIMIT: usize = 8 * 1024 * 1024;
+// A first checkpoint packs a whole project. Larger batches reduce repeated
+// packing/index setup while keeping ordinary incremental checkpoints small.
+const INITIAL_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Use a fresh checkpoint repository handle and record every tree/commit written
 /// through it. `finish` verifies all objects and detaches the memory backend before
@@ -23,11 +26,16 @@ pub(super) struct ObjectWriter<'repo, 'odb> {
     memory: git2::Mempack<'odb>,
     pending: BTreeSet<Oid>,
     bytes: usize,
+    byte_limit: usize,
     failed: bool,
 }
 
 impl<'repo, 'odb> ObjectWriter<'repo, 'odb> {
-    pub(super) fn new(repo: &'repo Repository, odb: &'odb Odb<'repo>) -> Result<Self> {
+    pub(super) fn new(
+        repo: &'repo Repository,
+        odb: &'odb Odb<'repo>,
+        initial_checkpoint: bool,
+    ) -> Result<Self> {
         require_sha1(repo)?;
         Ok(Self {
             repo,
@@ -36,6 +44,11 @@ impl<'repo, 'odb> ObjectWriter<'repo, 'odb> {
             memory: odb.add_new_mempack_backend(1_000)?,
             pending: BTreeSet::new(),
             bytes: 0,
+            byte_limit: if initial_checkpoint {
+                INITIAL_BYTE_LIMIT
+            } else {
+                BYTE_LIMIT
+            },
             failed: false,
         })
     }
@@ -46,7 +59,7 @@ impl<'repo, 'odb> ObjectWriter<'repo, 'odb> {
         if self.disk.odb()?.exists(id) {
             return Ok(id);
         }
-        if self.bytes.saturating_add(bytes.len()) > BYTE_LIMIT {
+        if self.bytes.saturating_add(bytes.len()) > self.byte_limit {
             self.flush()?;
         }
         let result = self.repo.blob(bytes).map_err(Into::into);
@@ -66,7 +79,7 @@ impl<'repo, 'odb> ObjectWriter<'repo, 'odb> {
         if self.pending.insert(id) {
             self.bytes = self.bytes.saturating_add(size);
         }
-        if self.pending.len() >= OBJECT_LIMIT || self.bytes >= BYTE_LIMIT {
+        if self.pending.len() >= OBJECT_LIMIT || self.bytes >= self.byte_limit {
             self.flush()?;
         }
         Ok(id)
@@ -133,6 +146,18 @@ impl<'repo, 'odb> ObjectWriter<'repo, 'odb> {
 /// remaining objects are packed in bounded batches. Completeness is verified
 /// against a fresh destination handle before any caller publishes refs.
 pub(super) fn copy_objects(from: &Repository, to: &Repository) -> Result<usize> {
+    transfer_objects(from, to, false)
+}
+
+/// Like `copy_objects` for a repository whose packs this process has just
+/// fetched: the transport's indexer already recomputed every object ID and
+/// checked each pack's checksum, so its packs and indexes are linked (or
+/// copied, across volumes) as they are rather than indexed a second time.
+pub(super) fn adopt_objects(from: &Repository, to: &Repository) -> Result<usize> {
+    transfer_objects(from, to, true)
+}
+
+fn transfer_objects(from: &Repository, to: &Repository, adopt: bool) -> Result<usize> {
     require_sha1(from)?;
     require_sha1(to)?;
     let source = from.odb()?;
@@ -151,6 +176,10 @@ pub(super) fn copy_objects(from: &Repository, to: &Repository) -> Result<usize> 
                 .extension()
                 .is_some_and(|extension| extension == "pack")
             {
+                if adopt && path.with_extension("idx").is_file() {
+                    adopt_pack(&path, &to.path().join("objects/pack"))?;
+                    continue;
+                }
                 let mut writer = target.packwriter()?;
                 std::io::copy(&mut fs::File::open(&path)?, &mut writer)?;
                 writer.commit()?;
@@ -184,6 +213,25 @@ pub(super) fn copy_objects(from: &Repository, to: &Repository) -> Result<usize> 
         return Err(failure("Copied Git history is incomplete"));
     }
     Ok(ids.len())
+}
+
+/// Places a pack with its index (and reverse index, when present) in
+/// `directory`, the index last so the pack is never visible without its data.
+fn adopt_pack(pack: &Path, directory: &Path) -> Result<()> {
+    for extension in ["pack", "rev", "idx"] {
+        let from = pack.with_extension(extension);
+        if !from.is_file() {
+            continue;
+        }
+        let to = directory.join(
+            from.file_name()
+                .ok_or_else(|| failure("Git pack has no name"))?,
+        );
+        if fs::hard_link(&from, &to).is_err() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_batch(from: &Repository, target: &Odb<'_>, ids: &[Oid]) -> Result<()> {
@@ -378,7 +426,7 @@ mod tests {
     fn blobs_trees_and_commits_survive_without_the_memory_backend() {
         let (_temporary, repo) = repository();
         let odb = repo.odb().unwrap();
-        let mut writer = ObjectWriter::new(&repo, &odb).unwrap();
+        let mut writer = ObjectWriter::new(&repo, &odb, false).unwrap();
         let blob = writer.blob(b"text").unwrap();
         let mut builder = repo.treebuilder(None).unwrap();
         builder.insert("page.json", blob, 0o100_644).unwrap();
@@ -427,7 +475,7 @@ mod tests {
     fn object_and_byte_limits_flush_before_finish() {
         let (_temporary, repo) = repository();
         let odb = repo.odb().unwrap();
-        let mut writer = ObjectWriter::new(&repo, &odb).unwrap();
+        let mut writer = ObjectWriter::new(&repo, &odb, false).unwrap();
         let mut first = None;
         for index in 0..OBJECT_LIMIT {
             let id = writer.blob(index.to_string().as_bytes()).unwrap();
@@ -457,7 +505,7 @@ mod tests {
     fn failed_pack_preserves_memory_and_rejects_further_writes() {
         let (_temporary, repo) = repository();
         let odb = repo.odb().unwrap();
-        let mut writer = ObjectWriter::new(&repo, &odb).unwrap();
+        let mut writer = ObjectWriter::new(&repo, &odb, false).unwrap();
         let id = writer.blob(b"unpublished").unwrap();
         let directory = repo.path().join("objects/pack");
         fs::remove_dir(&directory).unwrap();
@@ -522,6 +570,43 @@ mod tests {
     }
 
     #[test]
+    fn adopts_fetched_packs_as_they_are_and_packs_the_rest() {
+        let (_source_directory, source) = repository();
+        let packed = source.blob(b"packed").unwrap();
+        assert!(persist(&source, &[packed], &|| false).unwrap());
+        let loose = source.blob(b"loose").unwrap();
+        let names = |repo: &Repository| {
+            fs::read_dir(repo.path().join("objects/pack"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let fetched = names(&source);
+        let (_target_directory, target) = repository();
+        assert_eq!(adopt_objects(&source, &target).unwrap(), 2);
+        let adopted = names(&target);
+        assert!(
+            fetched.is_subset(&adopted),
+            "the fetched pack keeps its name"
+        );
+        let pack = fetched
+            .iter()
+            .find(|name| {
+                Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == "pack")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(source.path().join("objects/pack").join(pack)).unwrap(),
+            fs::read(target.path().join("objects/pack").join(pack)).unwrap()
+        );
+        let copied = Repository::open_bare(target.path()).unwrap();
+        assert_eq!(copied.find_blob(packed).unwrap().content(), b"packed");
+        assert_eq!(copied.find_blob(loose).unwrap().content(), b"loose");
+    }
+
+    #[test]
     fn flush_restores_read_only_permissions() {
         let (temporary, _repo) = repository();
         let path = temporary.path().join("test-pack");
@@ -538,7 +623,7 @@ mod tests {
         let (_temporary, repo) = repository();
         let existing = repo.blob(b"already saved").unwrap();
         let odb = repo.odb().unwrap();
-        let mut writer = ObjectWriter::new(&repo, &odb).unwrap();
+        let mut writer = ObjectWriter::new(&repo, &odb, false).unwrap();
         assert_eq!(writer.blob(b"already saved").unwrap(), existing);
         writer.record(existing).unwrap();
         assert!(writer.pending.is_empty());

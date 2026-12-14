@@ -2,11 +2,11 @@
 // Copyright (c) 2023–2026 BluInk
 
 //! WAL-consistent database snapshots. This alone is not a full project backup:
-//! the caller must independently copy the protected Git and LFS object stores.
+//! the caller must independently copy the protected Git and local attachment object stores.
 
 use super::{Error, Result, SCHEMA_VERSION, Store, body};
 use rusqlite::{
-    Connection, OpenFlags,
+    Connection, OpenFlags, Transaction,
     backup::{Backup, StepResult},
 };
 use serde::{Deserialize, Serialize};
@@ -90,10 +90,6 @@ pub(super) fn create_database(
 }
 
 /// Verify private records as well as SQL pages and foreign keys.
-pub(crate) fn verify(connection: &Connection, pin: &str) -> Result<Snapshot> {
-    verify_schema(connection, pin, SCHEMA_VERSION)
-}
-
 pub(super) fn verify_schema(
     connection: &Connection,
     pin: &str,
@@ -126,23 +122,7 @@ pub(super) fn verify_schema(
             "Snapshot is missing its maintenance protection record.".to_owned(),
         ));
     }
-    let broken: bool = connection.query_row(
-        "WITH required(item_id,revision_uuid) AS (
-            SELECT item_id,base_revision FROM submission
-            UNION ALL SELECT item_id,accepted_revision FROM submission
-            UNION ALL SELECT item_id,revision_uuid FROM revision_pin WHERE expires_ms IS NULL OR expires_ms>?1
-        ) SELECT EXISTS(SELECT 1 FROM required p WHERE
-            NOT EXISTS(SELECT 1 FROM item i WHERE i.id=p.item_id AND i.revision=p.revision_uuid)
-            AND NOT EXISTS(SELECT 1 FROM revision r WHERE r.item_id=p.item_id AND r.revision_uuid=p.revision_uuid))",
-        [chrono::Utc::now().timestamp_millis()], |row| row.get(0),
-    )?;
-    if broken {
-        return Err(Error::Invalid(
-            "Snapshot is missing a retained submission or pinned revision.".to_owned(),
-        ));
-    }
-    verify_manifests(connection)?;
-    verify_blocks(connection)?;
+    verify_bodies(connection)?;
     let (project_id, generation) = connection.query_row(
         "SELECT project_uuid,generation FROM project_state WHERE singleton=1",
         [],
@@ -156,49 +136,40 @@ pub(super) fn verify_schema(
     })
 }
 
-fn verify_manifests(connection: &Connection) -> Result<()> {
-    let mut manifests =
-        connection.prepare("SELECT block_ids FROM body WHERE block_ids IS NOT NULL ORDER BY id")?;
-    let mut rows = manifests.query([])?;
-    let mut exists = connection.prepare_cached("SELECT EXISTS(SELECT 1 FROM block WHERE id=?1)")?;
-    while let Some(row) = rows.next()? {
-        for id in body::decode(&row.get::<_, Vec<u8>>(0)?)? {
-            if !exists.query_row([id], |row| row.get::<_, bool>(0))? {
-                return Err(Error::Invalid(
-                    "Snapshot document references a missing block.".to_owned(),
-                ));
-            }
-        }
+/// Every item has its content, and each content matches the digest its
+/// revision recorded, so a damaged copy is refused before it is restored.
+fn verify_bodies(connection: &Connection) -> Result<()> {
+    let missing: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item i LEFT JOIN item_body b ON b.item_id=i.id WHERE b.item_id IS NULL)",
+        [],
+        |row| row.get(0),
+    )?;
+    if missing {
+        return Err(Error::Invalid(
+            "Snapshot has an item without content.".to_owned(),
+        ));
     }
-    Ok(())
-}
-
-fn verify_blocks(connection: &Connection) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let mut statement = connection.prepare("SELECT digest,document_json FROM block ORDER BY id")?;
+    let mut statement =
+        connection.prepare("SELECT content_json,content_sha256 FROM item_body ORDER BY item_id")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let expected: Vec<u8> = row.get(0)?;
-        let json: String = row.get(1)?;
-        if Sha256::digest(json.as_bytes()).as_slice() != expected {
+        let content: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if body::sha256(&content)? != row.get::<_, String>(1)? {
             return Err(Error::Invalid(
-                "Snapshot document block checksum does not match its content.".to_owned(),
+                "Snapshot content does not match its checksum.".to_owned(),
             ));
         }
     }
     Ok(())
 }
 
-/// Called only on an unpublished, fully copied backup restore. Pending Git work
-/// and unrelated maintenance owners remain intact for normal startup recovery.
-pub(crate) fn prepare_restore(connection: &mut Connection, snapshot: &Snapshot) -> Result<()> {
-    if verify(connection, &snapshot.maintenance_pin)? != *snapshot {
-        return Err(Error::Invalid(
-            "Backup manifest does not match its database snapshot.".to_owned(),
-        ));
-    }
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+/// Finalize an unpublished backup verified in this transaction. Pending Git
+/// work and unrelated maintenance owners remain available for startup recovery.
+pub(super) fn prepare_restore(
+    transaction: &Transaction<'_>,
+    snapshot: &Snapshot,
+    steps: &[super::migrations::Step],
+) -> Result<()> {
     transaction.execute(
         "DELETE FROM maintenance_pin WHERE id=?1",
         [&snapshot.maintenance_pin],
@@ -208,8 +179,7 @@ pub(crate) fn prepare_restore(connection: &mut Connection, snapshot: &Snapshot) 
         [uuid::Uuid::now_v7().to_string()],
     )?;
     transaction.execute("DELETE FROM change_batch", [])?;
-    transaction.commit()?;
-    Ok(())
+    super::migrations::apply_steps(transaction, steps)
 }
 
 #[cfg(test)]
@@ -265,9 +235,12 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(verify(&copy, &pin.id).unwrap(), saved);
         copy.execute("INSERT INTO maintenance_pin(id,kind,destination,created_ms) VALUES ('unrelated','migration','other',0)",[]).unwrap();
-        prepare_restore(&mut copy, &saved).unwrap();
+        let tx = copy.transaction().unwrap();
+        let verified = verify_schema(&tx, &pin.id, SCHEMA_VERSION).unwrap();
+        assert_eq!(verified, saved);
+        prepare_restore(&tx, &verified, &[]).unwrap();
+        tx.commit().unwrap();
         let new_epoch: String = copy
             .query_row("SELECT change_epoch FROM project_state", [], |row| {
                 row.get(0)
@@ -298,14 +271,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_manifest_blocks_fail_snapshot_verification_and_keep_live_pin() {
+    fn altered_content_fails_snapshot_verification_and_keeps_live_pin() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
         let prepared = body::PreparedBody::new(&serde_json::json!({"document":{"type":"doc","content":[{"type":"paragraph","attrs":{"id":"a"}}]}})).unwrap();
         store
             .write(move |transaction| {
-                prepared.install(transaction)?;
-                transaction.execute("DELETE FROM block", [])?;
+                transaction.execute("INSERT INTO entity(id,uuid) VALUES (1,'snapshot-test')", [])?;
+                transaction.execute(
+                    "INSERT INTO item(id,header_json,title_sort,created_ms,modified_ms) VALUES (1,?1,'',0,0)",
+                    [serde_json::json!({"id":"snapshot-test","revision":"r","meta":{"type":"page","state":"active"}}).to_string()],
+                )?;
+                prepared.install(transaction, 1)?;
+                transaction.execute(
+                    "UPDATE item_body SET content_json='{\"document\":{\"type\":\"doc\"}}'",
+                    [],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -315,7 +296,7 @@ mod tests {
             create(&store, &pin.id, &destination)
                 .unwrap_err()
                 .to_string()
-                .contains("missing block")
+                .contains("checksum")
         );
         drop(store);
         assert!(
@@ -324,31 +305,5 @@ mod tests {
                 .read(maintenance::protected)
                 .unwrap()
         );
-    }
-    #[test]
-    fn dangling_private_revision_pin_prevents_backup_completion() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
-        store.write(|tx| {
-            tx.execute("INSERT INTO entity(uuid) VALUES (?1)",[Uuid::now_v7().to_string()])?;
-            tx.execute("INSERT INTO revision_pin(owner_kind,owner_id,item_id,revision_uuid) SELECT 'editor','broken',id,'missing' FROM entity",[])?;
-            Ok(())
-        }).unwrap();
-        let destination = root.path().join("broken.sqlite3");
-        let pin = maintenance::protect(&store, "backup", &destination).unwrap();
-        assert!(
-            create(&store, &pin.id, &destination)
-                .unwrap_err()
-                .to_string()
-                .contains("pinned revision")
-        );
-        assert!(store.read(maintenance::protected).unwrap());
-        store
-            .write(|tx| {
-                tx.execute("UPDATE revision_pin SET expires_ms=0", [])?;
-                Ok(())
-            })
-            .unwrap();
-        assert!(store.read(|tx| verify(tx, &pin.id)).is_ok());
     }
 }

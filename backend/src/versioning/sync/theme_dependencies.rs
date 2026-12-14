@@ -81,20 +81,14 @@ pub(super) fn repair(
             if left.get(&path) == right.get(&path) {
                 continue;
             }
-            let text = |files: &BTreeMap<String, Oid>| -> Result<Option<String>> {
-                files
-                    .get(&path)
-                    .map(|oid| {
-                        String::from_utf8(repo.find_blob(*oid)?.content().to_vec())
-                            .map_err(|_| failure("Theme files must contain UTF-8 or LFS pointers"))
-                    })
-                    .transpose()
+            let text = |files: &BTreeMap<String, Oid>| {
+                super::decisions::source(repo, &path, files.get(&path).copied())
             };
             let (b, l, r) = (text(base)?, text(left)?, text(right)?);
             let mut proposal =
                 decisions::file::propose(context, &path, b.as_deref(), l.as_deref(), r.as_deref())?;
             if let Proposal::File(file) = &mut proposal {
-                let selected = super::decisions::fragment(repo, chosen)?;
+                let selected = super::decisions::fragment(repo, &path, chosen)?;
                 file.provisional = file
                     .alternatives
                     .iter()
@@ -140,12 +134,12 @@ mod tests {
             left: Source::Commit {
                 id: "left".into(),
                 committer_time: 1,
-                device: "first".into(),
+                device: Some("00000000-0000-7000-8000-000000000001".into()),
             },
             right: Source::Commit {
                 id: "right".into(),
                 committer_time: 2,
-                device: "second".into(),
+                device: Some("00000000-0000-7000-8000-000000000002".into()),
             },
         };
         let proposals = repair(&repo, &context, [&base, &left, &right], &mut candidate).unwrap();

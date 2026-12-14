@@ -17,6 +17,7 @@ export async function dependencyLicenseTexts(pkg) {
 	if (pkg.license_file && !files.includes(pkg.license_file))
 		files.push(pkg.license_file)
 	if (pkg.name === 'r-efi') files.push('AUTHORS')
+	if (pkg.name === 'libdeflate-sys') files.push('libdeflate/COPYING')
 	if (pkg.name === 'libgit2-sys') {
 		// These required files include libgit2's linking exception and credits.
 		// Keep the binding's SPDX policy unchanged; preserve bundled text verbatim.

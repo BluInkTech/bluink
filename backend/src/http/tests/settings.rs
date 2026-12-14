@@ -78,97 +78,37 @@ fn reusable_theme_rpc_round_trips_revisions_and_assets_without_an_index() {
 }
 
 #[test]
-fn default_workspace_selection_preserves_normal_settings_and_workspace_integrity() {
-    let f = Fixture::new(true);
-    let main = f.call("read_workspace_context", json!({}))["defaultWorkspace"].clone();
-    assert_eq!(main["meta"]["title"], "All notes");
-    let mut content = main["content"].clone();
-    let view = content["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|widget| widget["config"]["kind"] == "layout")
-        .unwrap();
-    content["widgets"][view]["config"]["mode"] = json!("table");
-    let changed = f.call("update_item", json!({"id":main["id"],"version":main["version"],"meta":{"title":"Writing"},"content":content}));
-    assert_eq!(
-        f.call("read_workspace_context", json!({}))["defaultWorkspace"]["content"],
-        content
+fn the_start_page_persists_and_workspace_operations_are_gone() {
+    let mut f = Fixture::new(true);
+    let all = f.call("list_smart_folders", json!({}))[0].clone();
+    let today = f.call("list_dashboards", json!({}))[0].clone();
+    assert_eq!(today["title"], "Today");
+    let desk = f.call(
+        "create_dashboard",
+        json!({"folderId": all["id"], "title": "Desk"}),
     );
+    let page = json!({"kind": "dashboard", "id": desk["id"]});
+    let context = f.call("set_start_page", json!({"page": page}));
+    assert_eq!(context["startPage"], page);
     f.error(
-        "update_item",
-        json!({"id":main["id"],"version":main["version"],"meta":{},"content":content}),
-        StatusCode::BAD_REQUEST,
-    );
-    assert_ne!(changed["version"], main["version"]);
-    f.error(
-        "delete_item",
-        json!({"id":main["id"]}),
-        StatusCode::BAD_REQUEST,
-    );
-    let other = f.call(
-        "create_item",
-        json!({"meta":{"type":"workspace","title":"Research"},"content":{}}),
-    );
-    f.call(
-        "remove_workspace",
-        json!({"id":main["id"],"version":changed["version"],"replacementId":other["id"]}),
-    );
-    f.call("delete_item", json!({"id":main["id"]}));
-    assert_eq!(
-        f.call("read_workspace_context", json!({}))["defaultWorkspace"]["id"],
-        other["id"]
-    );
-    f.error(
-        "delete_item",
-        json!({"id":other["id"]}),
+        "set_start_page",
+        json!({"page": {"kind": "dashboard", "id": all["id"]}}),
         StatusCode::BAD_REQUEST,
     );
     for name in [
-        "read_default_view",
-        "update_default_view",
-        "read_default_workspace",
-        "set_default_workspace",
+        "set_start_dashboard",
+        "set_start_view",
+        "create_folder_from_setup",
+        "read_workspace_context",
+        "remove_workspace",
+        "resolve_workspace_notes",
+        "create_workspace_from_setup",
+        "set_note_pin",
     ] {
         f.error(name, json!({}), StatusCode::NOT_FOUND);
     }
-    let mut f = f;
     f.reopen(true);
-    assert_eq!(
-        f.call("read_workspace_context", json!({}))["defaultWorkspace"]["id"],
-        other["id"]
-    );
-}
-
-#[test]
-fn removing_the_default_workspace_persists_its_explicit_replacement() {
-    let mut f = Fixture::new(false);
-    let main = f.call("read_workspace_context", json!({}))["defaultWorkspace"].clone();
-    let other = f.call(
-        "create_item",
-        json!({"meta":{"type":"workspace","title":"Replacement"},"content":{}}),
-    );
-    f.error(
-        "remove_workspace",
-        json!({"id":main["id"],"version":main["version"]}),
-        StatusCode::BAD_REQUEST,
-    );
-    let result = f.call(
-        "remove_workspace",
-        json!({"id":main["id"],"version":main["version"],"replacementId":other["id"]}),
-    );
-    assert_eq!(result["defaultWorkspace"], other);
-    f.reopen(false);
-    assert_eq!(f.call("read_workspace_context", json!({})), result);
-    assert_eq!(
-        f.call("read_item", json!({"id":main["id"]}))["meta"]["state"],
-        "archived"
-    );
-    f.error(
-        "remove_workspace",
-        json!({"id":other["id"],"version":other["version"]}),
-        StatusCode::BAD_REQUEST,
-    );
+    assert_eq!(f.call("read_project_context", json!({})), context);
 }
 
 #[test]

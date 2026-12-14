@@ -52,7 +52,7 @@ pub(super) fn keep_both(
         ));
     };
     if let Some(existing) = files.get(&path) {
-        if decisions::fragment(repo, Some(*existing))? == *other {
+        if decisions::fragment(repo, &path, Some(*existing))? == *other {
             return Ok(());
         }
         return Err(failure(

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Remote {
+    /// A bare repository folder, exchanged through libgit2.
     Local(PathBuf),
-    Https(url::Url),
-    Ssh(url::Url),
+    /// An HTTPS repository exchanged through libgit2.
+    Network(url::Url),
 }
 
 impl Remote {
@@ -26,16 +27,6 @@ impl Remote {
         if Path::new(input).is_absolute() {
             return Ok(Self::Local(PathBuf::from(input)));
         }
-        let normalized;
-        let input = if !input.contains("://") && input.contains('@') {
-            let (host, path) = input
-                .split_once(':')
-                .ok_or_else(|| failure("Invalid SSH repository URL"))?;
-            normalized = format!("ssh://{host}/{path}");
-            normalized.as_str()
-        } else {
-            input
-        };
         let url = url::Url::parse(input).map_err(|_| failure("Invalid repository URL"))?;
         if url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
             return Err(failure(
@@ -50,15 +41,10 @@ impl Remote {
             "https"
                 if url.username().is_empty() && url.host_str().is_some() && url.path() != "/" =>
             {
-                Ok(Self::Https(url))
-            }
-            "ssh"
-                if url.host_str().is_some() && !url.username().is_empty() && url.path() != "/" =>
-            {
-                Ok(Self::Ssh(url))
+                Ok(Self::Network(url))
             }
             _ => Err(failure(
-                "Use an absolute local path, file://, https:// or SSH URL with a username",
+                "Use an absolute local path, file:// or https:// URL",
             )),
         }
     }
@@ -69,15 +55,8 @@ impl Remote {
                 .to_str()
                 .ok_or_else(|| failure("Repository path must be UTF-8"))?
                 .to_owned(),
-            Self::Https(url) | Self::Ssh(url) => url.to_string(),
+            Self::Network(url) => url.to_string(),
         })
-    }
-
-    pub(crate) fn host_key(&self) -> Option<String> {
-        match self {
-            Self::Ssh(url) => Some(format!("{}:{}", url.host_str()?, url.port().unwrap_or(22))),
-            _ => None,
-        }
     }
 
     pub(crate) fn initialize_local(path: &Path) -> Result<Self> {
@@ -100,7 +79,15 @@ impl Remote {
         let Self::Local(path) = self else {
             return Err(failure("Not a local destination"));
         };
-        let metadata = std::fs::symlink_metadata(path)?;
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(failure(
+                    "There is no repository at that folder. Check the path, or choose Create a new local repository.",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(failure(
                 "Local destination must be a real bare repository directory",

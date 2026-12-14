@@ -61,7 +61,16 @@ fn named_versions_are_idempotent_and_read_original_content_without_a_remote() {
             item_id: page["id"].as_str().unwrap().into(),
         })
         .unwrap();
-    assert_eq!(original, page);
+    assert_eq!(original, Some(page));
+    // An item the checkpoint doesn't hold is absent, not an error.
+    let absent = fixture
+        .store
+        .historical_item(&model::HistoryItemRequest {
+            commit_id: version.commit_id.clone(),
+            item_id: "01a264fc-0000-7000-8000-000000000000".into(),
+        })
+        .unwrap();
+    assert_eq!(absent, None);
     assert!(fixture.store.status().unwrap().dirty);
     let repo = crate::versioning::checkpoints::open(&fixture.root).unwrap();
     assert!(repo.remotes().unwrap().is_empty());
@@ -85,7 +94,7 @@ fn named_versions_are_idempotent_and_read_original_content_without_a_remote() {
 }
 
 #[test]
-fn local_assets_use_lfs_pointers_and_historical_bytes_survive_replacement() {
+fn local_assets_use_git_blobs_and_historical_bytes_survive_replacement() {
     let fixture = Fixture::new();
     let page = fixture.page("Images");
     let id = page["id"].as_str().unwrap();
@@ -125,103 +134,12 @@ fn local_assets_use_lfs_pointers_and_historical_bytes_survive_replacement() {
                 .join("cover.png"),
         )
         .unwrap();
-    assert!(
-        std::str::from_utf8(repo.find_blob(entry.id()).unwrap().content())
-            .unwrap()
-            .starts_with("version https://git-lfs.github.com/spec/v1\n")
+    assert_eq!(
+        repo.find_blob(entry.id()).unwrap().content(),
+        b"original-image"
     );
     drop(entry);
     drop(tree);
-    drop(repo);
-    // Page history checks only that page's attachments.
-    let other = fixture.page("Other images");
-    let other = other["id"].as_str().unwrap();
-    crate::versioning::test_support::asset(&fixture.root, other, "cover.png", b"other-image")
-        .unwrap();
-    fixture.store.checkpoint().unwrap();
-    std::fs::remove_file(
-        crate::versioning::test_support::asset_file(&fixture.root, other, "cover.png").unwrap(),
-    )
-    .unwrap();
-    let request = |item_id: Option<&str>| model::HistoryRequest {
-        item_id: item_id.map(str::to_owned),
-        before: None,
-        limit: None,
-    };
-    let scoped = fixture.store.history(&request(Some(id))).unwrap();
-    assert!(
-        scoped
-            .entries
-            .iter()
-            .all(|entry| entry.attachments_available)
-    );
-    let project = fixture.store.history(&request(None)).unwrap();
-    assert!(!project.entries[0].attachments_available);
-    fixture.close();
-}
-
-#[test]
-fn attachment_inventory_persists_history_and_current_tree_coverage() {
-    use checkpoints::inventory::{Work, current, history};
-    let fixture = Fixture::new();
-    let page = fixture.page("Cover");
-    let id = page["id"].as_str().unwrap();
-    for value in [b"original".as_slice(), b"replacement".as_slice()] {
-        super::test_support::asset(&fixture.root, id, "cover.png", value).unwrap();
-        fixture.store.checkpoint().unwrap();
-    }
-    let repo = checkpoints::open(&fixture.root).unwrap();
-    let parent = repository::head(&repo).unwrap().unwrap();
-    super::test_support::save(
-        &fixture.root,
-        json!({"id":id,"meta":{"title":"New title"}}),
-        page["revision"].as_str(),
-        "2026-10-30",
-    )
-    .unwrap();
-    fixture.store.checkpoint().unwrap();
-    let head = repository::head(&repo).unwrap().unwrap();
-    let sql = crate::store::Store::open(&fixture.root).unwrap();
-    let mut warm = Work::default();
-    assert_eq!(
-        history(&repo, &sql, &[head], &[parent], &mut warm).unwrap(),
-        Vec::<lfs::Pointer>::new()
-    );
-    let expected = history(&repo, &sql, &[head], &[], &mut warm).unwrap();
-    assert_eq!(expected.len(), 2);
-    assert_eq!(
-        (warm.commit_diffs, warm.pointer_blobs),
-        (0, 0),
-        "local capture installed complete commit deltas"
-    );
-    let tip = current(&repo, &sql, &[head], &mut warm).unwrap();
-    assert_eq!(tip.len(), 1);
-    assert_eq!(tip[0].identity().1, 11);
-    assert!(warm.shard_fills > 0);
-    sql.write(|tx| {
-        tx.execute("DELETE FROM git_inventory_commit", [])?;
-        Ok(())
-    })
-    .unwrap();
-    let mut cold = Work::default();
-    assert_eq!(
-        history(&repo, &sql, &[head], &[], &mut cold).unwrap(),
-        expected
-    );
-    assert!(cold.commit_diffs >= 3);
-    drop(sql);
-    let reopened = crate::store::Store::open(&fixture.root).unwrap();
-    let mut work = Work::default();
-    assert_eq!(
-        history(&repo, &reopened, &[head], &[], &mut work).unwrap(),
-        expected
-    );
-    assert_eq!(current(&repo, &reopened, &[head], &mut work).unwrap(), tip);
-    assert_eq!(
-        (work.commit_diffs, work.pointer_blobs, work.shard_fills),
-        (0, 0, 0)
-    );
-    drop(reopened);
     drop(repo);
     fixture.close();
 }

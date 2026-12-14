@@ -16,12 +16,12 @@ fn context() -> Context {
         left: Source::Commit {
             id: "a".into(),
             committer_time: 100,
-            device: "Laptop".into(),
+            device: Some("00000000-0000-7000-8000-000000000001".into()),
         },
         right: Source::Commit {
             id: "b".into(),
             committer_time: 200,
-            device: "Desktop".into(),
+            device: Some("00000000-0000-7000-8000-000000000002".into()),
         },
     }
 }
@@ -165,7 +165,7 @@ fn choosing_the_other_property_schema_keeps_its_values_and_other_metadata() {
 
 #[test]
 fn deleted_declaration_restores_surviving_edits_and_records_missing_alternative() {
-    for kind in ["tag", "label", "property", "snippet"] {
+    for kind in ["label", "property", "snippet"] {
         let declaration = named(kind, "shared");
         let declaration_id = declaration["id"].as_str().unwrap().to_owned();
         let base = snapshot(std::slice::from_ref(&declaration));
@@ -173,7 +173,6 @@ fn deleted_declaration_restores_surviving_edits_and_records_missing_alternative(
         edited["content"]["description"] = json!("Surviving edit");
         let mut note = page(10);
         match kind {
-            "tag" => note["tags"] = json!(["shared"]),
             "label" => {
                 note["content"]["document"]["content"][0]["attrs"]["labels"] = json!(["shared"]);
             }
@@ -240,7 +239,7 @@ fn task_repair_archives_all_children_without_replacing_their_text() {
 }
 
 #[test]
-fn unsupported_missing_parent_and_default_workspace_return_no_plan() {
+fn unsupported_missing_parent_returns_no_plan() {
     let note = page(10);
     let task = record(&id(11), "task", json!({"noteId":id(10),"text":"Preserve"}));
     let base = snapshot(&[note, task.clone()]);
@@ -250,22 +249,6 @@ fn unsupported_missing_parent_and_default_workspace_return_no_plan() {
             &context(),
             &config(),
             &std::iter::once(id(10)).collect(),
-            Snapshots {
-                base: &base,
-                left: &base,
-                right: &candidate,
-                candidate: &candidate
-            }
-        )
-        .is_err()
-    );
-    let mut candidate = snapshot(&[]);
-    candidate.items.remove(&id(1));
-    assert!(
-        repair(
-            &context(),
-            &config(),
-            &BTreeSet::new(),
             Snapshots {
                 base: &base,
                 left: &base,
@@ -319,10 +302,10 @@ fn independent_property_groups_do_not_include_unrelated_fields() {
 
 #[test]
 fn group_identity_ignores_revisions_but_tracks_the_base_epoch() {
-    let declaration = named("tag", "shared");
+    let declaration = named("label", "shared");
     let declaration_id = declaration["id"].as_str().unwrap().to_owned();
     let mut note = page(10);
-    note["tags"] = json!(["shared"]);
+    note["content"]["document"]["content"][0]["attrs"]["labels"] = json!(["shared"]);
     let base = snapshot(std::slice::from_ref(&declaration));
     let mut left = snapshot(&[declaration, note.clone()]);
     let right = snapshot(&[]);
@@ -400,11 +383,11 @@ fn overlay_removes_stale_references_and_exposes_new_ones() {
 
 #[test]
 fn archived_declaration_preserves_candidate_edits_and_only_repairs_state() {
-    let declaration = named("tag", "shared");
+    let declaration = named("label", "shared");
     let declaration_id = declaration["id"].as_str().unwrap().to_owned();
     let base = snapshot(std::slice::from_ref(&declaration));
     let mut note = page(10);
-    note["tags"] = json!(["shared"]);
+    note["content"]["document"]["content"][0]["attrs"]["labels"] = json!(["shared"]);
     let left = snapshot(&[declaration.clone(), note.clone()]);
     let mut archived = declaration;
     archived["meta"]["state"] = json!("archived");

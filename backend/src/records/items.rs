@@ -22,16 +22,14 @@ pub(crate) struct ReadItemRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct ReadItemsRequest {
-    pub(crate) ids: Option<Vec<String>>,
-    pub(crate) query: Option<QueryDocument>,
+    pub(crate) ids: Vec<String>,
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<ReadOptions>", optional))]
     pub(crate) options: ReadOptions,
-    pub(crate) limit: Option<u32>,
-    pub(crate) offset: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -45,16 +43,16 @@ pub(crate) struct QueryItemsRequest {
     pub(crate) options: ReadOptions,
     pub(crate) limit: Option<u32>,
     pub(crate) offset: Option<u32>,
-    pub(crate) pin_scope_id: Option<String>,
-    pub(crate) prioritize_pins: Option<bool>,
 }
 
+/// The active pages among candidate IDs that match a query, such as recent
+/// notes within a smart folder, in candidate order.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(optional_fields = nullable))]
-pub(crate) struct ResolveWorkspaceNotesRequest {
-    pub(crate) workspace_id: String,
+pub(crate) struct ResolveNotesRequest {
+    pub(crate) query: QueryDocument,
     pub(crate) ids: Vec<String>,
     pub(crate) limit: Option<u8>,
 }
@@ -74,12 +72,10 @@ pub(crate) struct PublicItem {
         ts(as = "std::collections::BTreeMap<String, crate::domain::project::types::OpaqueJson>")
     )]
     pub(crate) content: serde_json::Map<String, Value>,
+    /// The item's tags, by tag ID, sorted; absent when it has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub(crate) tags: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub(crate) pins: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub(crate) preview: Option<String>,
@@ -105,9 +101,6 @@ pub(crate) struct TaskCounts {
 pub(crate) struct QueryItemsResult {
     pub(crate) items: Vec<PublicItem>,
     pub(crate) count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub(crate) pinned_count: Option<usize>,
 }
 
 pub(crate) fn canonical_item(mut value: Value, with_content: bool) -> Result<PublicItem> {

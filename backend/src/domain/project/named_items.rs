@@ -2,6 +2,8 @@
 // Copyright (c) 2023–2026 BluInk
 
 //! Deterministic identities shared by declarations, snippets and portable writers.
+//! Labels, properties and snippets are identified by their key; tags are not:
+//! they have ordinary item identities and a name that can change.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
@@ -17,7 +19,7 @@ pub(crate) fn id(kind: &str, key: &str) -> String {
 }
 
 pub(crate) fn is_named(kind: &str) -> bool {
-    matches!(kind, "tag" | "label" | "property" | "snippet")
+    matches!(kind, "label" | "property" | "snippet")
 }
 
 pub(crate) fn validate_identity(item: &Value, expected_id: &str) -> Result<(), String> {
@@ -63,10 +65,11 @@ mod tests {
     use super::*;
     #[test]
     fn named_identity_is_stable_namespaced_and_a_valid_item_uuid() {
-        let tag = id("tag", "history");
-        assert_eq!(tag, id("tag", "history"));
-        assert_ne!(tag, id("label", "history"));
-        assert_ne!(tag, id("tag", "history/1900"));
-        assert!(super::super::identity::is_item_id(&tag));
+        let label = id("label", "history");
+        assert_eq!(label, id("label", "history"));
+        assert_ne!(label, id("property", "history"));
+        assert_ne!(label, id("label", "history_1900"));
+        assert!(super::super::identity::is_item_id(&label));
+        assert!(!is_named("tag"));
     }
 }

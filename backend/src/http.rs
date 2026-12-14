@@ -3,6 +3,7 @@
 
 //! Product HTTP transport: requests, files and responses remain entirely in Rust.
 mod artifacts;
+mod change_socket;
 pub(crate) mod files;
 mod headers;
 pub(crate) mod sized_images;
@@ -21,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Extension, Router, middleware};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Semaphore, oneshot};
+use tokio::sync::{Mutex, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::application::Application;
@@ -41,10 +42,13 @@ pub(crate) const BLOCKING_CAPACITY: usize = 8;
 struct HttpState {
     application: Weak<Application>,
     work: Arc<Semaphore>,
+    /// Upgraded sockets outlive the graceful drain, so they close on this.
+    closing: watch::Receiver<bool>,
 }
 
 struct Server {
     work: Arc<Semaphore>,
+    closing: watch::Sender<bool>,
     shutdown: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -79,7 +83,8 @@ impl Runtime {
         application.check_running()?;
         let (shutdown, stopped) = oneshot::channel();
         let work = Arc::new(Semaphore::new(BLOCKING_CAPACITY));
-        let router = router(application, Arc::clone(&work));
+        let (closing, closed) = watch::channel(false);
+        let router = router(application, Arc::clone(&work), closed);
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(async {
@@ -89,6 +94,7 @@ impl Runtime {
         });
         *server = Some(Server {
             work,
+            closing,
             shutdown,
             task,
         });
@@ -105,9 +111,11 @@ impl Runtime {
             shutdown,
             mut task,
             work,
+            closing,
         }) = server.take()
         {
             work.close();
+            closing.send_replace(true);
             let _ = shutdown.send(());
             if let Ok(result) = tokio::time::timeout(DRAIN_TIMEOUT, &mut task).await {
                 result.map_err(internal_error)?.map_err(internal_error)?;
@@ -124,8 +132,13 @@ impl Runtime {
 }
 
 // Both the listener and in-process HTTP tests use this complete production router.
-fn router(application: &Arc<Application>, work: Arc<Semaphore>) -> Router {
+fn router(
+    application: &Arc<Application>,
+    work: Arc<Semaphore>,
+    closing: watch::Receiver<bool>,
+) -> Router {
     Router::new()
+        .route("/api/changes/socket", any(change_socket::serve))
         .route("/api/upload_asset", any(uploads::serve))
         .route("/api/upload_asset/", any(uploads::serve))
         .route("/api/export_artifact/{id}", any(artifacts::serve))
@@ -140,6 +153,7 @@ fn router(application: &Arc<Application>, work: Arc<Semaphore>) -> Router {
         .with_state(HttpState {
             application: Arc::downgrade(application),
             work,
+            closing,
         })
 }
 
@@ -147,6 +161,7 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         if let Some(server) = self.server.get_mut().take() {
             server.work.close();
+            server.closing.send_replace(true);
             let _ = server.shutdown.send(());
             server.task.abort();
         }
@@ -303,6 +318,7 @@ fn error_response(record: &trace::Record, error: ApplicationError) -> Response {
         ApplicationError::InvalidRequest(message) => {
             rpc_failure(record, StatusCode::BAD_REQUEST, &message)
         }
+        ApplicationError::NotFound(message) => rpc_failure(record, StatusCode::NOT_FOUND, &message),
         ApplicationError::InvalidQuery(diagnostics) => {
             let started = Instant::now();
             let error = diagnostics

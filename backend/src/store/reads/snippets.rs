@@ -19,7 +19,7 @@ pub(crate) fn query(
         ));
     }
     let term = text.trim().to_lowercase().replace('\n', " ");
-    let filter = "FROM snippet_projection s JOIN item i ON i.id=s.item_id JOIN entity e ON e.id=i.id WHERE i.type='snippet' AND i.state='active' AND (instr(e.named_key,?1)>0 OR instr(s.search_text,?1)>0)";
+    let filter = "FROM item_projection p JOIN item i ON i.id=p.item_id JOIN entity e ON e.id=i.id WHERE i.type='snippet' AND i.state='active' AND (instr(e.named_key,?1)>0 OR instr(p.snippet_search_text,?1)>0)";
     let count: i64 = tx.query_row(&format!("SELECT count(*) {filter}"), [&term], |row| {
         row.get(0)
     })?;
@@ -56,7 +56,7 @@ pub(crate) fn usages(tx: &Transaction<'_>, id: &str) -> Result<Vec<SnippetUsage>
         if occurrences.is_empty() {
             continue;
         }
-        usages.push(serde_json::from_value(json!({"noteId":uuid,"noteTitle":item["meta"]["title"].as_str().unwrap_or("Untitled"),"revision":item["revision"],"occurrences":occurrences}))?);
+        usages.push(serde_json::from_value(json!({"noteId":uuid,"noteTitle":item["meta"]["title"].as_str().unwrap_or("Untitled"),"archived":item["meta"]["state"] != "active","revision":item["revision"],"occurrences":occurrences}))?);
     }
     Ok(usages)
 }

@@ -6,6 +6,7 @@ use crate::structured_query::fixtures::{
 };
 
 use super::{QueryDocument, SearchOptions, facet_counts, search};
+use crate::domain::project::types::FacetKind;
 use crate::store::{fields, normalize};
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
@@ -37,9 +38,15 @@ fn record(
         params![id, uuid],
     )
     .unwrap();
-    tx.execute("INSERT INTO body(id,content_json) VALUES(?1,'{}')", [id])
-        .unwrap();
-    tx.execute("INSERT INTO item(id,header_json,body_id,title_sort,created_ms,modified_ms) VALUES(?1,?2,?1,?3,1767225600000,1767225600000)",params![id,header.to_string(),normalize::sort_key(title)]).unwrap();
+    tx.execute("INSERT INTO item(id,header_json,title_sort,created_ms,modified_ms) VALUES(?1,?2,?3,1767225600000,1767225600000)",params![id,header.to_string(),normalize::sort_key(title)]).unwrap();
+    tx.execute(
+        "INSERT INTO item_body(item_id,content_json,content_sha256) VALUES(?1,'{}',?2)",
+        params![
+            id,
+            crate::store::body::sha256(&serde_json::json!({})).unwrap()
+        ],
+    )
+    .unwrap();
     tx.execute("INSERT INTO item_projection(item_id,preview,analyzed_text_hash,word_count) VALUES(?1,?2,'test',3)",params![id,body]).unwrap();
     fields::replace(tx, id, &metadata, None).unwrap();
     crate::store::fts::update_title(tx, id, title).unwrap();
@@ -55,9 +62,7 @@ fn ids(tx: &Transaction<'_>, document: &QueryDocument) -> Vec<String> {
             content: false,
             limit: 100,
             offset: 0,
-            pin_scope: None,
-            prioritize_pins: false,
-            timezone: chrono_tz::UTC,
+            timezone: jiff::tz::TimeZone::UTC,
         },
     )
     .unwrap()
@@ -118,6 +123,10 @@ fn metadata_tokens_keep_array_boundaries_presence_and_scalar_types() {
         vec![first.clone()]
     );
     assert_eq!(
+        ids(&tx, &criteria([field("person", "MARY-JANE")])),
+        vec![first.clone()]
+    );
+    assert_eq!(
         ids(&tx, &criteria([field("segments", "red train")])).len(),
         1
     );
@@ -140,7 +149,7 @@ fn option_rank_sort_is_live_paginated_and_uses_earliest_multi_choice() {
     let content =
         json!({"key":"stage","valueType":"multiSelect","options":["review","draft","final"]});
     tx.execute(
-        "UPDATE body SET content_json=?1 WHERE id=10",
+        "UPDATE item_body SET content_json=?1 WHERE item_id=10",
         [content.to_string()],
     )
     .unwrap();
@@ -189,9 +198,7 @@ fn option_rank_sort_is_live_paginated_and_uses_earliest_multi_choice() {
             content: false,
             limit: 1,
             offset: 1,
-            pin_scope: None,
-            prioritize_pins: false,
-            timezone: chrono_tz::UTC,
+            timezone: jiff::tz::TimeZone::UTC,
         },
     )
     .unwrap();
@@ -200,32 +207,35 @@ fn option_rank_sort_is_live_paginated_and_uses_earliest_multi_choice() {
 }
 
 #[test]
-fn facet_counts_use_unique_active_owners_and_hierarchical_selection() {
+fn facet_counts_use_unique_active_owners_and_exact_selection() {
     let mut connection = connection();
     let tx = connection.transaction().unwrap();
     record(&tx, 1, "page", "One", "", json!({}));
     record(&tx, 2, "page", "Two", "", json!({}));
-    for (id, key) in [(101, "parent/child"), (102, "other"), (103, "parent")] {
+    // Tags are keyed by their item ID alone; readable IDs keep this legible.
+    for (id, uuid) in [(101, "parent_child"), (102, "other"), (103, "parent")] {
         tx.execute(
-            "INSERT INTO entity(id,uuid,named_kind,named_key) VALUES(?1,?2,'tag',?3)",
-            params![id, format!("tag-{id}"), key],
+            "INSERT INTO entity(id,uuid) VALUES(?1,?2)",
+            params![id, uuid],
         )
         .unwrap();
     }
-    for (owner, target) in [(1, 101), (1, 103), (1, 102), (2, 103), (2, 102)] {
+    // Note 3 has only parent_child: a tag that starts like parent is not parent.
+    record(&tx, 3, "page", "Three", "", json!({}));
+    for (owner, target) in [(1, 101), (1, 103), (1, 102), (2, 103), (2, 102), (3, 101)] {
         tx.execute(
             "INSERT INTO relation(kind,source_id,target_id) VALUES('tag',?1,?2)",
             params![owner, target],
         )
         .unwrap();
     }
-    let counts = facet_counts(&tx, "tag", &["parent".into()], Some("page")).unwrap();
+    let counts = facet_counts(&tx, FacetKind::Tag, &["parent".into()], Some("page"), None).unwrap();
     assert_eq!(
         counts
             .iter()
             .map(|count| (count.tid.as_str(), count.count))
             .collect::<Vec<_>>(),
-        vec![("other", 2), ("parent/child", 1)]
+        vec![("other", 2), ("parent_child", 1)]
     );
 }
 
@@ -240,8 +250,8 @@ fn catalogue_counts_only_eligible_owners_even_if_an_edge_outlives_its_item() {
         "
         UPDATE item SET header_json=json_set(header_json,'$.meta.state','archived') WHERE id=4;
         INSERT INTO entity(id,uuid) VALUES(5,'missing-owner');
-        INSERT INTO entity(id,uuid,named_kind,named_key) VALUES
-            (10,'a','tag','a'),(11,'b','tag','b'),(12,'c','label','c'),(13,'unused','tag','unused');
+        INSERT INTO entity(id,uuid) VALUES (10,'a'),(11,'b'),(13,'unused');
+        INSERT INTO entity(id,uuid,named_kind,named_key) VALUES (12,'label-c','label','c');
         INSERT INTO relation(kind,source_id,target_id) VALUES
             ('tag',1,10),('tag',2,10),('tag',3,10),('tag',4,10),('tag',5,10),
             ('tag',3,11),('tag',4,11),('tag',5,11),
@@ -250,24 +260,44 @@ fn catalogue_counts_only_eligible_owners_even_if_an_edge_outlives_its_item() {
     )
     .unwrap();
     let counts = |kind, source| {
-        facet_counts(&tx, kind, &[], source)
+        facet_counts(&tx, kind, &[], source, None)
             .unwrap()
             .into_iter()
             .map(|entry| (entry.tid, entry.count))
             .collect::<Vec<_>>()
     };
-    assert_eq!(counts("tag", Some("page")), [("a".to_owned(), 2)]);
-    assert_eq!(counts("label", Some("page")), [("c".to_owned(), 1)]);
+    assert_eq!(counts(FacetKind::Tag, Some("page")), [("a".to_owned(), 2)]);
     assert_eq!(
-        counts("tag", Some("template")),
+        counts(FacetKind::Label, Some("page")),
+        [("c".to_owned(), 1)]
+    );
+    assert_eq!(
+        counts(FacetKind::Tag, Some("template")),
         [("a".to_owned(), 1), ("b".to_owned(), 1)]
     );
     assert_eq!(
-        counts("tag", None),
+        counts(FacetKind::Tag, None),
         [("a".to_owned(), 3), ("b".to_owned(), 1)]
     );
     tx.execute("UPDATE item SET header_json=json_set(header_json,'$.meta.state','archived') WHERE type='page'",[]).unwrap();
-    assert_eq!(counts("tag", Some("page")), vec![]);
+    assert_eq!(counts(FacetKind::Tag, Some("page")), vec![]);
+    tx.execute(
+        "UPDATE item SET header_json=json_set(header_json,'$.meta.state','active') WHERE id=4",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        counts(FacetKind::Tag, Some("page")),
+        [("a".to_owned(), 1), ("b".to_owned(), 1)]
+    );
+    tx.execute(
+        "DELETE FROM relation WHERE source_id=4 AND kind='label'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(counts(FacetKind::Label, Some("page")), vec![]);
+    tx.execute("DELETE FROM item WHERE id=4", []).unwrap();
+    assert_eq!(counts(FacetKind::Tag, Some("page")), vec![]);
 }
 
 #[test]
@@ -316,13 +346,6 @@ fn negative_and_gapped_phrases_preserve_membership_and_pin_priority() {
         ids(&tx, &criteria([exclude(phrase("red train"))])),
         vec![first.clone()]
     );
-    tx.execute("INSERT INTO entity(id,uuid) VALUES(100,'workspace')", [])
-        .unwrap();
-    tx.execute(
-        "INSERT INTO relation(kind,source_id,target_id) VALUES('pin',2,100)",
-        [],
-    )
-    .unwrap();
     let document = criteria([]).sorted([asc("stage")]);
     let results = search(
         &tx,
@@ -331,22 +354,18 @@ fn negative_and_gapped_phrases_preserve_membership_and_pin_priority() {
             content: false,
             limit: 1,
             offset: 0,
-            pin_scope: Some("workspace"),
-            prioritize_pins: true,
-            timezone: chrono_tz::UTC,
+            timezone: jiff::tz::TimeZone::UTC,
         },
     )
     .unwrap();
-    assert_eq!(results.pinned_count, Some(1));
     assert_eq!(results.count, 2);
-    assert_eq!(results.items[0].id, second);
+    assert_eq!(results.items[0].id, first);
     assert_eq!(
         super::matching_ids(
             &tx,
             &document,
-            None,
             Some(std::slice::from_ref(&first)),
-            chrono_tz::UTC
+            jiff::tz::TimeZone::UTC
         )
         .unwrap(),
         vec![first.clone()]
@@ -355,9 +374,8 @@ fn negative_and_gapped_phrases_preserve_membership_and_pin_priority() {
         super::matching_ids(
             &tx,
             &document,
-            None,
             Some(&vec![first.clone(); 40_000]),
-            chrono_tz::UTC
+            jiff::tz::TimeZone::UTC
         )
         .unwrap(),
         vec![first.clone()]
@@ -367,7 +385,8 @@ fn negative_and_gapped_phrases_preserve_membership_and_pin_priority() {
     let mut candidates = vec![second.clone(), first.clone()];
     candidates.extend(vec![first.clone(); 40_000]);
     let cards =
-        super::candidate_page_cards(&tx, &document, None, &candidates, 50, chrono_tz::UTC).unwrap();
+        super::candidate_page_cards(&tx, &document, &candidates, 50, jiff::tz::TimeZone::UTC)
+            .unwrap();
     assert_eq!(
         cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>(),
         vec![second, first]
@@ -398,7 +417,7 @@ fn sqlite_membership_matches_frozen_tantivy_fixtures() {
     // Typed date expectations correct the former numeric-year and timestamp
     // tokenization defects while preserving the rest of the frozen corpus.
     for (query, expected) in cases {
-        let actual = super::matching_ids(&tx, &query, None, None, chrono_tz::UTC).unwrap();
+        let actual = super::matching_ids(&tx, &query, None, jiff::tz::TimeZone::UTC).unwrap();
         assert_eq!(actual, expected, "{query:?}");
     }
 }
@@ -462,7 +481,7 @@ fn default_lists_read_pages_in_index_order_and_other_scopes_seek_headers() {
     )
     .unwrap();
     let plan = |document: QueryDocument| {
-        let compiled = super::compile(&tx, &document, None, chrono_tz::UTC).unwrap();
+        let compiled = super::compile(&tx, &document, jiff::tz::TimeZone::UTC).unwrap();
         tx.prepare(&format!(
             "EXPLAIN QUERY PLAN SELECT i.uuid FROM {} WHERE {} ORDER BY {} LIMIT 50 OFFSET 50",
             compiled.from,
@@ -506,7 +525,7 @@ fn default_lists_read_pages_in_index_order_and_other_scopes_seek_headers() {
         criteria([
             field("type", "page"),
             exclude(archived()),
-            crate::structured_query::fixtures::tag("history"),
+            crate::structured_query::fixtures::tag("01a0e2a0-0000-7000-8000-000000007001"),
         ]),
         criteria([exclude(archived())]),
         criteria([field("type", "page")]),
@@ -575,8 +594,8 @@ fn pages_query_task_facts_relative_dates_and_page_links() {
     tx.execute("INSERT INTO entity(id,uuid) VALUES(11,'due')", [])
         .unwrap();
     fields::declare(&tx, 11, &json!({"key":"due_date","valueType":"date"})).unwrap();
-    let today = chrono::Utc::now().date_naive();
-    let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+    let today = crate::time::utc_date(jiff::Timestamp::now());
+    let day = |offset: i64| (today + jiff::Span::new().days(offset)).to_string();
     let area = record(&tx, 1, "page", "Health", "", json!({}));
     let marathon = record(
         &tx,

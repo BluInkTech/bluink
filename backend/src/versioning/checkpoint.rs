@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The history worker checkpoints canonical SQLite captures without scanning files.
 use super::{History, Result, checkpoints, failure, model::HistoryStatus, repository};
-use crate::store::io::{self, LockMode};
+use crate::store::io;
 use git2::{Oid, Repository};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 impl History {
     pub(super) fn canonical(&self) -> Result<Arc<crate::store::Store>> {
@@ -28,6 +27,17 @@ impl History {
             })
             .map_err(|error| failure(error.to_string()))
     }
+    pub(super) fn content_generation(&self) -> Result<i64> {
+        self.canonical()?
+            .read(|tx| {
+                Ok(
+                    tx.query_row("SELECT content_generation FROM project_state", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .map_err(|error| failure(error.to_string()))
+    }
     #[cfg(test)]
     pub(crate) fn initialize(self: &Arc<Self>) -> Result<()> {
         self.initialize_with_progress(&|_, _, _| {})
@@ -43,7 +53,7 @@ impl History {
         checkpoints::initialize(&self.root)?;
         report("Recovering local Git history", 0, 0);
         let repo = checkpoints::open(&self.root)?;
-        let _lease = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _lease = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         checkpoints::recover(&repo, self.canonical()?.as_ref())?;
         report("Checkpointing saved changes", 0, 0);
@@ -55,7 +65,7 @@ impl History {
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = checkpoints::open(&self.root)?;
-        let lease = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let lease = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         self.checkpoint_locked(&repo)?;
         drop(lease);
@@ -63,8 +73,8 @@ impl History {
         self.status()
     }
     pub(super) fn checkpoint_locked(&self, repo: &Repository) -> Result<()> {
-        let device = self.device()?;
-        checkpoints::checkpoint_locked(repo, self.canonical()?.as_ref(), &device.id, &device.name)?;
+        let device_id = self.device_id()?;
+        checkpoints::checkpoint_locked(repo, self.canonical()?.as_ref(), &device_id)?;
         let mut state = self
             .schedule
             .lock()
@@ -206,11 +216,16 @@ impl History {
         Ok(())
     }
     fn maintain(&self, cancelled: impl Fn() -> bool) -> Result<()> {
+        let repo = checkpoints::open(&self.root)?;
+        let Some(_transfer) = io::try_lock_file(&repo.path().join("bluink-transfer.lock"))
+            .map_err(|error| failure(format!("{error:#}")))?
+        else {
+            return Ok(());
+        };
         let Ok(_serial) = self.serial.try_lock() else {
             return Ok(());
         };
-        let repo = checkpoints::open(&self.root)?;
-        let _lease = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _lease = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         let protected=self.canonical()?.read(|tx|Ok(tx.query_row::<bool,_,_>("SELECT EXISTS(SELECT 1 FROM maintenance_pin) OR EXISTS(SELECT 1 FROM git_operation)",[],|row|row.get(0))?)).map_err(|error|failure(error.to_string()))?;
         if !protected {
@@ -239,12 +254,9 @@ impl History {
         tree: Oid,
         message: &str,
     ) -> Result<Oid> {
-        let device = self.device()?;
+        let device_id = self.device_id()?;
         let signature = git2::Signature::now("Bluink", "local@bluink.invalid")?;
-        let message = format!(
-            "{message}\n\nBluink-Device: {}\nBluink-Device-Name: {}\n",
-            device.id, device.name
-        );
+        let message = format!("{message}\n\nBluink-Device: {device_id}\n");
         let parents = parents
             .iter()
             .map(|id| repo.find_commit(*id))
@@ -258,51 +270,14 @@ impl History {
             &parents.iter().collect::<Vec<_>>(),
         )?)
     }
-
-    fn device(&self) -> Result<Device> {
-        let _lock = io::lock_file(
-            &self.user_directory.join("device.lock"),
-            LockMode::Exclusive,
-        )
-        .map_err(|error| failure(format!("{error:#}")))?;
-        let path = self.user_directory.join("device.json");
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let device: Device = serde_json::from_slice(&bytes)?;
-                crate::domain::project::identity::ItemId::try_from(device.id.as_str())?;
-                if device.name.chars().any(char::is_control) {
-                    return Err(failure("Invalid device name"));
-                }
-                Ok(device)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let device = Device {
-                    id: uuid::Uuid::now_v7().to_string(),
-                    name: hostname::get()?
-                        .to_string_lossy()
-                        .chars()
-                        .filter(|character| !character.is_control())
-                        .take(120)
-                        .collect(),
-                };
-                io::write_json_atomic(&path, &device)
-                    .map_err(|error| failure(format!("{error:#}")))?;
-                Ok(device)
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Device {
-    id: String,
-    name: String,
 }
 pub(super) fn change_summary(objects: &BTreeMap<String, Option<Oid>>) -> String {
     let mut counts = BTreeMap::<&str, usize>::new();
     for path in objects.keys() {
-        let kind = if path.starts_with("items/") {
+        // Writing statistics and derived relations aren't settings a writer changed.
+        let kind = if path.starts_with("stats/") || path.starts_with("relations/") {
+            continue;
+        } else if path.starts_with("items/") {
             "item"
         } else if path.starts_with("assets/") {
             "attachment"
@@ -312,6 +287,9 @@ pub(super) fn change_summary(objects: &BTreeMap<String, Option<Oid>>) -> String 
             "project setting"
         };
         *counts.entry(kind).or_default() += 1;
+    }
+    if counts.is_empty() {
+        return "writing statistics".to_owned();
     }
     counts
         .into_iter()

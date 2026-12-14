@@ -328,12 +328,6 @@ mod tests {
         assert_eq!(archived["paragraph"], updated["paragraph"]);
         assert_ne!(archived["revision"], updated["revision"]);
         assert!(
-            write_snippet(&root, "con", paragraph("Duplicate"), None)
-                .unwrap_err()
-                .to_string()
-                .contains("already exists")
-        );
-        assert!(
             write_snippet(
                 &root,
                 "con",
@@ -352,6 +346,11 @@ mod tests {
             .unwrap_err()
             .contains("archived")
         );
+        // A new snippet may take the archived one's key: it comes back, with the new text.
+        let revived = write_snippet(&root, "con", paragraph("Again"), None).unwrap();
+        assert_eq!(revived["state"], "active");
+        assert_eq!(revived["paragraph"], paragraph("Again"));
+        assert_eq!(revived["createdAt"], created["createdAt"]);
         temporary.close().unwrap();
     }
 

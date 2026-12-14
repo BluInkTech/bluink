@@ -34,13 +34,13 @@ impl Live<'_, '_> {
                 "SELECT i.uuid FROM field_definition f JOIN field_presence p ON p.field_id=f.id JOIN item i ON i.id=p.item_id WHERE f.key=?1",
                 key.as_str(),
             ),
-            Dependency::Named { kind, key } => {
-                let id = crate::domain::project::named_items::id(kind.as_str(), key);
-                let result=self.0.prepare_cached("SELECT e.uuid FROM relation r JOIN entity t ON t.id=r.target_id JOIN entity e ON e.id=r.source_id WHERE t.uuid=?1 AND r.kind IN ('tag','label','snippet_citation','snippet_embed')")?.query_map([id],|row|row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Dependency::Named { .. } => {
+                let id = dependency.target_id();
+                let result=self.0.prepare_cached("SELECT e.uuid FROM relation r JOIN entity t ON t.id=r.target_id JOIN entity e ON e.id=r.source_id WHERE t.uuid=?1 AND r.kind IN ('label','snippet_citation','snippet_embed')")?.query_map([id],|row|row.get(0))?.collect::<rusqlite::Result<_>>()?;
                 return Ok(result);
             }
             Dependency::Item(id) => (
-                "SELECT e.uuid FROM relation r JOIN entity t ON t.id=r.target_id JOIN entity e ON e.id=r.source_id WHERE t.uuid=?1 AND r.kind IN ('pin','task_owner','publication_member')",
+                "SELECT e.uuid FROM relation r JOIN entity t ON t.id=r.target_id JOIN entity e ON e.id=r.source_id WHERE t.uuid=?1 AND r.kind IN ('dashboard_folder','task_owner','publication_member')",
                 id.as_str(),
             ),
         };

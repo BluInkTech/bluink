@@ -23,9 +23,10 @@ pub(crate) mod test_support {
         (directory, root)
     }
 
-    pub(crate) fn activity_events(root: &std::path::Path) -> Vec<serde_json::Value> {
+    /// This device's writing not yet sealed into a stats record, by day and page.
+    pub(crate) fn activity_pending(root: &std::path::Path) -> Vec<serde_json::Value> {
         let store = crate::store::Store::shared(root).unwrap();
-        store.read(|tx|tx.prepare("SELECT json_object('itemId',p.uuid,'sourceItemId',s.uuid,'revision',a.revision_uuid,'kind',a.kind,'wordsAdded',a.words_added,'wordsDeleted',a.words_deleted,'netWordChange',a.words_added-a.words_deleted) FROM activity_event a JOIN entity p ON p.id=a.page_id JOIN entity s ON s.id=a.source_id ORDER BY a.occurred_ms,a.revision_uuid")?.query_map([],|row|row.get::<_,String>(0))?.map(|row|Ok(serde_json::from_str(&row?)?)).collect::<crate::store::Result<Vec<_>>>()).unwrap()
+        store.read(|tx|tx.prepare("SELECT json_object('day',a.day,'pageId',p.uuid,'wordsAdded',a.words_added,'wordsDeleted',a.words_deleted,'editingEvents',a.editing_events,'tasksCompleted',a.tasks_completed) FROM activity_pending a JOIN entity p ON p.id=a.page_id ORDER BY a.day,p.uuid")?.query_map([],|row|row.get::<_,String>(0))?.map(|row|Ok(serde_json::from_str(&row?)?)).collect::<crate::store::Result<Vec<_>>>()).unwrap()
     }
 
     pub(crate) fn seed_fixture_snippets(root: &std::path::Path) {

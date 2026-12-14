@@ -2,115 +2,64 @@
 // Copyright (c) 2023–2026 BluInk
 
 use super::*;
-use crate::structured_query::fixtures::{asc, criteria, tag};
 
 #[test]
-fn removing_workspaces_requires_a_fresh_revision_and_a_valid_default_replacement() {
-    let project = TestProject::new("remove-workspace");
+fn project_context_reports_fresh_identity_and_start_page_without_an_index() {
+    let project = TestProject::new("project-context");
     let app = project.application();
     app.initialize_sync().unwrap();
-    let context = execute(&app, "read_workspace_context", json!({})).unwrap();
-    let main = &context["defaultWorkspace"];
-    let other = execute(
-        &app,
-        "create_item",
-        json!({"meta":{"type":"workspace","title":"Other"},"content":{}}),
-    )
-    .unwrap();
-    let page = execute(&app, "create_item", json!({"meta":{"type":"page","title":"Retained note"},"content":{"document":{"type":"doc","content":[{"type":"paragraph"}]}}})).unwrap();
-    for replacement in [
-        Value::Null,
-        main["id"].clone(),
-        page["id"].clone(),
-        json!("missing"),
-    ] {
-        assert!(
-            execute(
-                &app,
-                "remove_workspace",
-                json!({"id":main["id"],"version":main["version"],"replacementId":replacement})
-            )
-            .is_err()
-        );
-        assert_eq!(
-            execute(&app, "read_workspace_context", json!({})).unwrap(),
-            context
-        );
-    }
-    let changed = execute(&app,"update_item",json!({"id":main["id"],"version":main["version"],"meta":{"title":"Renamed"},"content":main["content"]})).unwrap();
-    assert!(
-        execute(
-            &app,
-            "remove_workspace",
-            json!({"id":main["id"],"version":main["version"],"replacementId":other["id"]})
-        )
-        .is_err()
-    );
-    assert_eq!(
-        execute(&app, "read_workspace_context", json!({})).unwrap()["defaultWorkspace"],
-        changed
-    );
-    let removed = execute(
-        &app,
-        "remove_workspace",
-        json!({"id":changed["id"],"version":changed["version"],"replacementId":other["id"]}),
-    )
-    .unwrap();
-    assert_eq!(removed["defaultWorkspace"], other);
-    let archived = execute(&app, "read_item", json!({"id":main["id"]})).unwrap();
-    assert_eq!(archived["meta"]["state"], "archived");
-    assert_eq!(archived["content"], changed["content"]);
-    assert_eq!(
-        execute(&app, "read_item", json!({"id":page["id"]})).unwrap(),
-        page
-    );
-    assert!(
-        execute(
-            &app,
-            "remove_workspace",
-            json!({"id":other["id"],"version":other["version"]})
-        )
-        .is_err()
-    );
-    assert_eq!(
-        execute(&app, "read_workspace_context", json!({})).unwrap(),
-        removed
-    );
-    app.stop_sync().unwrap();
-    project.close().unwrap();
-}
-
-#[test]
-fn workspace_context_reports_fresh_default_identity_and_settings_without_an_index() {
-    let project = TestProject::new("workspace-context");
-    let app = project.application();
-    app.initialize_sync().unwrap();
-    let first = execute(&app, "read_workspace_context", json!({})).unwrap();
-    let config = crate::store::snapshots::read_project_config(&app.root)
+    let first = execute(&app, "read_project_context", json!({})).unwrap();
+    let initial = crate::store::snapshots::read_project_config(&app.root)
         .unwrap()
         .unwrap();
-    assert_eq!(first["projectId"], config["id"]);
+    assert_eq!(first["projectId"], initial["id"]);
+    assert_eq!(first["startPage"], initial["startPage"]);
+    assert_eq!(first["startPage"]["kind"], "dashboard");
+    let all = execute(&app, "list_smart_folders", json!({})).unwrap()[0].clone();
+    assert_eq!(first["allNotesId"], all["id"]);
+    let desk = execute(
+        &app,
+        "create_dashboard",
+        json!({"folderId": all["id"], "title": "Desk"}),
+    )
+    .unwrap();
+    let page = json!({"kind": "dashboard", "id": desk["id"]});
+    let chosen = execute(&app, "set_start_page", json!({"page": page})).unwrap();
+    assert_eq!(chosen["startPage"], page);
+    // The start page is an ordinary versioned project setting.
+    let saved = crate::store::snapshots::read_project_config(&app.root)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved["startPage"], page);
+    for key in ["id", "analytics", "format", "formatVersion"] {
+        assert_eq!(saved[key], initial[key]);
+    }
+    // Choosing it again changes nothing.
     assert_eq!(
-        first["defaultWorkspace"]["id"],
-        config["defaultWorkspaceId"]
+        execute(&app, "set_start_page", json!({"page": page})).unwrap(),
+        chosen
     );
-    assert_eq!(first["defaultWorkspace"]["meta"]["title"], "All notes");
-    let other = execute(&app, "create_item", json!({"meta":{"type":"workspace","title":"Research","summary":"Research workspace"},"content":{}})).unwrap();
-    execute(&app, "remove_workspace", json!({"id":first["defaultWorkspace"]["id"],"version":first["defaultWorkspace"]["version"],"replacementId":other["id"]})).unwrap();
-    let fresh = execute(&app, "read_workspace_context", json!({})).unwrap();
-    assert_eq!(fresh["projectId"], first["projectId"]);
-    assert_eq!(fresh["defaultWorkspace"], other);
-    let changed = execute(&app, "update_item", json!({"id":other["id"],"version":other["version"],"meta":{"title":"Writing","summary":"Continue here"},"content":other["content"]})).unwrap();
+    // A dashboard archived from another connection is read fresh.
+    let other_connection = crate::store::Store::open(&app.root).unwrap();
+    crate::store::commands::metadata(
+        &other_connection,
+        desk["id"].as_str().unwrap(),
+        desk["version"].as_str(),
+        serde_json::Map::from_iter([("state".to_owned(), json!("archived"))]),
+        false,
+    )
+    .unwrap();
+    drop(other_connection);
     assert_eq!(
-        execute(&app, "read_workspace_context", json!({})).unwrap()["defaultWorkspace"],
-        changed
+        execute(&app, "read_project_context", json!({})).unwrap()["startPage"],
+        first["startPage"]
     );
     let saved=app.database().unwrap().write(|tx| {
         let saved:(String,String,i64)=tx.query_row("SELECT canonical_json,revision,generation FROM project_record WHERE path='bluink.json'",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
         tx.execute("DELETE FROM project_record WHERE path='bluink.json'",[])?;Ok(saved)
     }).unwrap();
     assert!(matches!(
-        execute(&app, "read_workspace_context", json!({})),
+        execute(&app, "read_project_context", json!({})),
         Err(ApplicationError::Internal(_))
     ));
     app.database().unwrap().write(move|tx| {tx.execute("INSERT INTO project_record(path,canonical_json,revision,generation) VALUES ('bluink.json',?1,?2,?3)",rusqlite::params![saved.0,saved.1,saved.2])?;Ok(())}).unwrap();
@@ -119,76 +68,43 @@ fn workspace_context_reports_fresh_default_identity_and_settings_without_an_inde
 }
 
 #[test]
-fn default_workspace_uses_normal_versioned_settings_and_reads_fresh_canonical_values() {
-    let project = TestProject::new("default-workspace-settings");
+fn the_project_time_zone_is_a_versioned_setting() {
+    let project = TestProject::new("project-timezone");
     let app = project.application();
     app.initialize_sync().unwrap();
-    let initial = crate::store::snapshots::read_project_config(&app.root)
-        .unwrap()
-        .unwrap();
-    let main =
-        execute(&app, "read_workspace_context", json!({})).unwrap()["defaultWorkspace"].clone();
-    assert_eq!(main["id"], initial["defaultWorkspaceId"]);
-    assert_eq!(main["meta"]["title"], "All notes");
-    let mut content = main["content"].clone();
-    let view = content["widgets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|widget| widget["config"]["kind"] == "layout")
-        .unwrap();
-    assert_eq!(content["widgets"][view]["config"]["mode"], "cards");
-    content["widgets"][view]["config"]["mode"] = json!("table");
-    content["query"] = json!(criteria([tag("research")]).sorted([asc("title")]));
-    let updated = execute(&app, "update_item", json!({"id":main["id"],"version":main["version"],"meta":{"title":"Writing"},"content":content})).unwrap();
-    let fresh =
-        execute(&app, "read_workspace_context", json!({})).unwrap()["defaultWorkspace"].clone();
-    assert_eq!(fresh["content"], content);
-    assert_eq!(fresh["meta"]["title"], "Writing");
-    assert_ne!(updated["version"], main["version"]);
-    assert!(
-        execute(
-            &app,
-            "update_item",
-            json!({"id":main["id"],"version":main["version"],"meta":{},"content":content})
-        )
-        .is_err()
-    );
-    let other = execute(
+    let initial = execute(&app, "read_project_context", json!({})).unwrap();
+    assert_eq!(initial["timezone"], "Europe/London");
+    let chosen = execute(
         &app,
-        "create_item",
-        json!({"meta":{"type":"workspace","title":"Research"},"content":{}}),
+        "set_project_timezone",
+        json!({"timezone": "Asia/Kolkata"}),
     )
     .unwrap();
-    execute(
-        &app,
-        "remove_workspace",
-        json!({"id":main["id"],"version":updated["version"],"replacementId":other["id"]}),
-    )
-    .unwrap();
-    assert_eq!(
-        execute(&app, "read_workspace_context", json!({})).unwrap()["defaultWorkspace"]["id"],
-        other["id"]
-    );
+    assert_eq!(chosen["timezone"], "Asia/Kolkata");
+    assert_eq!(chosen["startPage"], initial["startPage"]);
     let saved = crate::store::snapshots::read_project_config(&app.root)
         .unwrap()
         .unwrap();
-    for key in ["id", "analytics"] {
-        assert_eq!(saved[key], initial[key]);
-    }
-    let other_connection = crate::store::Store::open(&app.root).unwrap();
-    let renamed = crate::store::commands::write(
-        &other_connection,
-        json!({"id":other["id"],"meta":{"title":"Research from another connection"}}),
-        other["version"].as_str(),
-        &app.activity_date().unwrap(),
-    )
-    .unwrap();
+    assert_eq!(saved["analytics"]["timezone"], "Asia/Kolkata");
+    // The day a change counts for follows the new zone.
     assert_eq!(
-        execute(&app, "read_workspace_context", json!({})).unwrap()["defaultWorkspace"]["version"],
-        renamed["revision"]
+        app.project_timezone().unwrap().iana_name(),
+        Some("Asia/Kolkata")
     );
-    drop(other_connection);
+    for timezone in ["Mars/Olympus", "", "asia/kolkata"] {
+        assert!(matches!(
+            execute(&app, "set_project_timezone", json!({"timezone": timezone})),
+            Err(ApplicationError::InvalidRequest(_))
+        ));
+    }
+    assert!(
+        execute(
+            &app,
+            "set_project_timezone",
+            json!({"timezone": "UTC", "offset": 0})
+        )
+        .is_err()
+    );
     app.stop_sync().unwrap();
     project.close().unwrap();
 }

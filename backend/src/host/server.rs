@@ -2,17 +2,18 @@
 // Copyright (c) 2023–2026 BluInk
 
 //! `bluink server`: one application, the HTTP listener and the terminal
-//! console, stopped once by a signal, the console's Quit or a `stop` line.
+//! console, stopped once by a signal (Ctrl+C or closing the window) or a
+//! `stop` line.
 
-use std::io::BufRead;
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use super::{Lifecycle, Outcome, memory, output, resources};
+use super::cli::ServerArgs;
+use super::{Lifecycle, Outcome, memory, output, project, resources};
 use crate::application::ApplicationOptions;
 use crate::console::{BluinkConsole, ConsoleOptions};
 use crate::host::session::ApplicationHandle;
@@ -32,19 +33,26 @@ impl Console {
     }
 }
 
-fn project_root(values: &Map<String, Value>) -> Result<PathBuf, String> {
+/// The project to serve. An interactive launch without a selector may
+/// create Default; scripts using `--plain` never create a project.
+fn select(
+    runtime: &tokio::runtime::Runtime,
+    lifecycle: &Arc<Lifecycle>,
+    args: &ServerArgs,
+) -> Result<project::Selected, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    Ok(match values.get("project").and_then(Value::as_str) {
-        Some(project) => cwd.join(project),
-        None => std::env::var_os("BLUINK_PROJECT_DIR").map_or(cwd, PathBuf::from),
-    })
+    let mut create = |root: &std::path::Path, id: uuid::Uuid| {
+        super::commands::create_project(runtime, lifecycle, root, id)
+    };
+    let creator: Option<project::Creator<'_>> = if args.plain { None } else { Some(&mut create) };
+    project::select(&args.project, &cwd, creator)
 }
 
-fn options(values: &Map<String, Value>) -> Result<ApplicationOptions, String> {
+fn options(root: &std::path::Path) -> Result<ApplicationOptions, String> {
     let resources = resources::Resources::locate()?;
     Ok(ApplicationOptions {
-        project_root: project_root(values)?.to_string_lossy().into_owned(),
-        workspace_template_path: resources.workspace_starter().to_string_lossy().into_owned(),
+        project_root: root.to_string_lossy().into_owned(),
+        starter_path: resources.workspace_starter().to_string_lossy().into_owned(),
         timezone: None,
         public_dir: Some(resources.web_directory()?),
         user_data_dir: Some(resources::user_data_dir()?),
@@ -53,16 +61,6 @@ fn options(values: &Map<String, Value>) -> Result<ApplicationOptions, String> {
         docx_font_folder: Some(resources.font_directory("docx")?),
         pdf_renderer: Some(resources::pdf_renderer()?),
     })
-}
-
-/// The port is validated before anything is opened.
-fn port(values: &Map<String, Value>) -> Result<u32, String> {
-    values
-        .get("port")
-        .and_then(Value::as_str)
-        .and_then(|port| port.parse::<u16>().ok())
-        .map(u32::from)
-        .ok_or_else(|| "Choose a port number from 0 to 65535.".to_owned())
 }
 
 /// A clearer error when the listener's port is taken.
@@ -140,41 +138,35 @@ fn open_browser(url: &str) {
     }
 }
 
-/// This project's identity, read without opening it for writing. None for a
-/// folder that holds no Bluink project yet.
-fn project_id(options: &ApplicationOptions) -> Option<String> {
-    let database = std::path::Path::new(&options.project_root).join(crate::store::DATABASE_NAME);
-    let connection =
-        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    connection
-        .query_row(
-            "SELECT project_uuid FROM project_state WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )
-        .ok()
-}
-
 /// The address of a Bluink already serving this project on `port`, if any.
 /// Anything else on the port is left to the normal port-in-use explanation.
 fn running_instance(options: &ApplicationOptions, port: u32) -> Option<String> {
     if port == 0 {
         return None;
     }
-    let expected = project_id(options)?;
+    let expected = project::stored_project_id(std::path::Path::new(&options.project_root))?;
     let url = format!("http://127.0.0.1:{port}");
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
-    let context: Value = client
-        .post(format!("{url}/api/read_workspace_context"))
-        .body("{}")
-        .send()
-        .ok()?
-        .json()
-        .ok()?;
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).ok()?));
+    let timeout = Duration::from_secs(2);
+    let mut stream = std::net::TcpStream::connect_timeout(&address, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    write!(
+        stream,
+        "POST /api/read_project_context HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+    .ok()?;
+    // Bluink answers with a fixed length and closes the connection, so the
+    // body is everything after the headers.
+    let mut response = Vec::new();
+    stream.take(1 << 20).read_to_end(&mut response).ok()?;
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")?;
+    if !response.starts_with(b"HTTP/1.1 200 ") {
+        return None;
+    }
+    let context: Value = serde_json::from_slice(&response[split + 4..]).ok()?;
     (context["projectId"].as_str() == Some(expected.as_str())).then_some(url)
 }
 
@@ -211,22 +203,21 @@ fn sample_memory(console: &Arc<BluinkConsole>, sampling: &Arc<AtomicBool>) {
 pub(super) fn run(
     runtime: &tokio::runtime::Runtime,
     lifecycle: &Arc<Lifecycle>,
-    values: &Map<String, Value>,
+    args: &ServerArgs,
 ) -> Outcome {
-    let port = match port(values) {
-        Ok(port) => port,
-        Err(error) => return Outcome::done(Some(anyhow::Error::msg(error)), false),
-    };
-    let options = match options(values) {
+    let port = u32::from(args.port);
+    let (options, selected) = match select(runtime, lifecycle, args)
+        .and_then(|selected| Ok((options(&selected.root)?, selected)))
+    {
         Ok(options) => options,
         Err(error) => return Outcome::done(Some(anyhow::Error::msg(error)), false),
     };
-    let open = values.get("no-open") != Some(&Value::Bool(true));
+    let open = !args.no_open;
     // A second launch for the same project reuses the running Bluink rather
     // than failing on its port.
     if let Some(url) = running_instance(&options, port) {
         if open {
-            open_browser(&format!("{url}/"));
+            open_browser(&args.open_url.clone().unwrap_or_else(|| format!("{url}/")));
         }
         output::line(&format!(
             "Bluink is already running for this project at {url}/{}",
@@ -238,10 +229,13 @@ pub(super) fn run(
         ));
         return Outcome::done(None, false);
     }
-    let plain = values.get("no-tui") == Some(&Value::Bool(true));
+    let plain = args.plain;
     let console = match BluinkConsole::new(ConsoleOptions {
         cli_version: resources::version(),
         mode: Some(if plain { "plain" } else { "auto" }.to_owned()),
+        new_project: selected.created,
+        project_name: selected.name,
+        open_url: args.open_url.clone(),
     }) {
         Ok(console) => Arc::new(console),
         Err(error) => return Outcome::done(Some(error), false),
@@ -255,7 +249,14 @@ pub(super) fn run(
     // Only an interactive console opens the browser; scripts and supervisors
     // use plain mode and decide for themselves.
     let open = open && console.interactive();
-    let mut outcome = runtime.block_on(serve(lifecycle, &console, options, port, open));
+    let mut outcome = runtime.block_on(serve(
+        lifecycle,
+        &console,
+        options,
+        port,
+        open,
+        args.open_url.clone(),
+    ));
     outcome.console = Some(Console { console, sampling });
     outcome
 }
@@ -266,6 +267,8 @@ async fn serve(
     options: ApplicationOptions,
     port: u32,
     open: bool,
+    // Where the browser opens instead of Bluink's own address.
+    open_url: Option<String>,
 ) -> Outcome {
     let application = match ApplicationHandle::new(options) {
         Ok(application) => Arc::new(application),
@@ -281,37 +284,9 @@ async fn serve(
         let lifecycle = Arc::clone(lifecycle);
         tokio::spawn(async move {
             lifecycle.requested().await;
-            application.stop().await
-        })
-    };
-    let failure = Arc::new(AtomicBool::new(false));
-    let actions = {
-        let lifecycle = Arc::clone(lifecycle);
-        let failure = Arc::clone(&failure);
-        let console = Arc::clone(console);
-        tokio::spawn(async move {
-            while !lifecycle.stopping() {
-                match console.next_action().await {
-                    Some(action) if action.kind == "shutdown" => {
-                        lifecycle.request(false);
-                    }
-                    Some(action) if action.kind == "openBrowser" => {
-                        if let Some(url) = action.url {
-                            tokio::task::spawn_blocking(move || open_browser(&url));
-                        }
-                    }
-                    Some(_) => {}
-                    None => {
-                        if !lifecycle.stopping() {
-                            tracing::error!(target: "bluink.host", event = "console_action_failed",
-                                "Console action failed; stopping Bluink");
-                            failure.store(true, Ordering::Release);
-                            lifecycle.request(false);
-                        }
-                        return;
-                    }
-                }
-            }
+            tokio::time::timeout(Duration::from_secs(10), application.close_server())
+                .await
+                .unwrap_or_else(|_| close_deadline())
         })
     };
     let started = async {
@@ -324,7 +299,7 @@ async fn serve(
             .await
             .map_err(|error| anyhow::Error::msg(explain_port_in_use(&error.to_string(), port)))?;
         if open {
-            let url = format!("http://{address}/");
+            let url = open_url.unwrap_or_else(|| format!("http://{address}/"));
             tokio::task::spawn_blocking(move || open_browser(&url));
         }
         Ok(())
@@ -343,14 +318,16 @@ async fn serve(
     };
     lifecycle.request(false);
     let cleanup = stopper.await;
-    actions.abort();
     let cleanup_failed = !matches!(cleanup, Ok(Ok(())));
-    let error = error.or_else(|| {
-        failure
-            .load(Ordering::Acquire)
-            .then(|| anyhow::Error::msg("The console stopped unexpectedly."))
-    });
     Outcome::done(error, cleanup_failed)
+}
+
+#[expect(
+    clippy::exit,
+    reason = "The standalone host must end stalled native transfers at its shutdown deadline."
+)]
+fn close_deadline() -> ! {
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -378,14 +355,5 @@ mod tests {
         assert_eq!(arguments.last().unwrap(), "http://127.0.0.1:9000/");
         assert!(browser_command("file:///etc/passwd").is_err());
         assert!(browser_command("javascript:alert(1)").is_err());
-    }
-
-    #[test]
-    fn ports_must_fit_sixteen_bits() {
-        let values =
-            |port: &str| Map::from_iter([("port".to_owned(), Value::String(port.to_owned()))]);
-        assert_eq!(port(&values("0")).unwrap(), 0);
-        assert!(port(&values("65536")).is_err());
-        assert!(port(&values("http")).is_err());
     }
 }

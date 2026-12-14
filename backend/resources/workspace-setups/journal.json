@@ -1,0 +1,146 @@
+{
+	"format": "bluink.setup",
+	"version": 1,
+	"name": "Journal",
+	"summary": "A dated page a day, newest first.",
+	"description": "Write an entry for each day. Today’s entry is one press away under Date in the notes header, and any earlier day is a press on the calendar.",
+	"properties": [],
+	"templates": [
+		{
+			"key": "entry",
+			"title": "Journal entry",
+			"values": {},
+			"document": {
+				"type": "doc",
+				"content": [
+					{
+						"type": "heading",
+						"attrs": {
+							"level": 2
+						},
+						"content": [
+							{
+								"type": "text",
+								"text": "Today"
+							}
+						]
+					},
+					{
+						"type": "paragraph"
+					},
+					{
+						"type": "heading",
+						"attrs": {
+							"level": 2
+						},
+						"content": [
+							{
+								"type": "text",
+								"text": "On my mind"
+							}
+						]
+					},
+					{
+						"type": "paragraph"
+					}
+				]
+			}
+		}
+	],
+	"folder": {
+		"title": "Journal",
+		"summary": "Daily entries, newest first.",
+		"icon": {
+			"kind": "symbol",
+			"name": "notebook"
+		},
+		"color": "amber",
+		"cover": {
+			"kind": "gradient",
+			"name": "dawn"
+		},
+		"query": {
+			"version": 1,
+			"clauses": [
+				{
+					"polarity": "required",
+					"predicate": {
+						"kind": "has",
+						"field": "journal_date"
+					}
+				}
+			],
+			"sort": [
+				{
+					"field": "journal_date",
+					"direction": "desc"
+				}
+			]
+		},
+		"calendarField": "meta.journal_date",
+		"template": "entry"
+	},
+	"dashboard": {
+		"description": "Daily entries, newest first.",
+		"widgets": [
+			{
+				"title": "How it works",
+				"config": {
+					"kind": "introduction",
+					"description": "Open Date in the notes header and choose Today’s entry. Each day gets its own page; choose a day on the calendar to read it again."
+				}
+			},
+			{
+				"config": {
+					"kind": "continue_writing",
+					"noteId": null
+				}
+			},
+			{
+				"config": {
+					"kind": "writing_goal"
+				}
+			},
+			{
+				"title": "This week",
+				"config": {
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "This week",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									}
+								]
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "journal_date",
+											"operator": "match",
+											"value": "last_7d"
+										}
+									}
+								],
+								"sort": []
+							}
+						}
+					]
+				}
+			},
+			{
+				"config": {
+					"kind": "writing_rhythm",
+					"days": 30
+				}
+			}
+		]
+	}
+}

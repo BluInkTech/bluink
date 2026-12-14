@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Duration, NaiveDate};
+use jiff::{ToSpan, civil::Date};
 use serde::Serialize;
 
 use crate::domain::project::activity::{ActivityDay, ItemActivity};
@@ -11,11 +11,11 @@ use crate::domain::project::activity::{ActivityDay, ItemActivity};
 /// Three years of days, enough for a year and the year before it.
 const MAX_RANGE_DAYS: i64 = 3 * 366;
 
-fn date(value: &str) -> Result<NaiveDate, String> {
+fn date(value: &str) -> Result<Date, String> {
     if value.len() != 10 {
         return Err("Date must use YYYY-MM-DD.".to_owned());
     }
-    NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| "Date must use YYYY-MM-DD.".to_owned())
+    Date::strptime("%Y-%m-%d", value).map_err(|_| "Date must use YYYY-MM-DD.".to_owned())
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -44,28 +44,28 @@ pub(crate) struct DashboardAnalytics {
 pub(crate) fn dashboard_range(
     start_date: Option<&str>,
     end_date: &str,
-) -> Result<(NaiveDate, NaiveDate), String> {
+) -> Result<(Date, Date), String> {
     let end = date(end_date)?;
     let start = if let Some(value) = start_date {
         date(value)?
     } else {
-        end.checked_sub_signed(Duration::days(364))
-            .ok_or_else(|| "Activity date range is too large.".to_owned())?
+        end.checked_sub(364.days())
+            .map_err(|_| "Activity date range is too large.".to_owned())?
     };
     if start > end {
         return Err("startDate must be no later than endDate.".to_owned());
     }
     // The dashboard compares a year with the year before it; every day in the
     // range becomes a row in the response.
-    if (end - start).num_days() >= MAX_RANGE_DAYS {
+    if crate::time::epoch_days(end) - crate::time::epoch_days(start) >= MAX_RANGE_DAYS {
         return Err("Activity date range is too large.".to_owned());
     }
     Ok((start, end))
 }
 
 pub(crate) fn summarize_days(
-    start: NaiveDate,
-    end: NaiveDate,
+    start: Date,
+    end: Date,
     recorded: Vec<ActivityDay>,
 ) -> Result<DashboardAnalytics, String> {
     let mut recorded = recorded
@@ -100,8 +100,8 @@ pub(crate) fn summarize_days(
             break;
         }
         current = current
-            .succ_opt()
-            .ok_or_else(|| "Activity date range is too large.".to_owned())?;
+            .tomorrow()
+            .map_err(|_| "Activity date range is too large.".to_owned())?;
     }
     summary.current_streak = streak;
     Ok(DashboardAnalytics {

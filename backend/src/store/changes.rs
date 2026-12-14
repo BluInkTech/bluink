@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +16,13 @@ use super::{Error, Result, Store};
 const BATCH_LIMIT: i64 = 64;
 const DETAIL_LIMIT: usize = 512;
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Change<'a> {
     pub(crate) id: &'a str,
     pub(crate) item_type: ItemType,
     pub(crate) operation: ChangeOperation,
+    #[serde(skip)]
     pub(crate) revision: Option<&'a str>,
 }
 
@@ -30,7 +33,7 @@ pub(super) fn reset_after_rebuild(tx: &Transaction<'_>) -> Result<()> {
         ChangeDomain::Fields,
         ChangeDomain::Decisions,
     ]);
-    append_batch(tx, &domains, &[], true).map(|_| ())
+    append_batch(tx, &domains, &[], true, false).map(|_| ())
 }
 
 /// Called in the same transaction as canonical writes and their projections.
@@ -39,7 +42,13 @@ pub(crate) fn publish(
     domains: &BTreeSet<ChangeDomain>,
     changes: &[Change<'_>],
 ) -> Result<i64> {
-    append_batch(transaction, domains, changes, changes.len() > DETAIL_LIMIT)
+    append_batch(
+        transaction,
+        domains,
+        changes,
+        changes.len() > DETAIL_LIMIT,
+        true,
+    )
 }
 
 fn append_batch(
@@ -47,40 +56,50 @@ fn append_batch(
     domains: &BTreeSet<ChangeDomain>,
     changes: &[Change<'_>],
     reset: bool,
+    content_changed: bool,
 ) -> Result<i64> {
+    let mut items = Vec::new();
+    if !reset {
+        items.extend(changes);
+        items.sort_unstable_by_key(|change| change.id);
+        if items.windows(2).any(|pair| pair[0].id == pair[1].id) {
+            return Err(Error::Invalid(
+                "An item occurs twice in one change batch.".to_owned(),
+            ));
+        }
+    }
     let generation: i64 = transaction.query_row(
-        "UPDATE project_state SET generation = generation + 1 WHERE singleton = 1 RETURNING generation",
-        [],
+        "UPDATE project_state SET generation = generation + 1,
+            content_generation = content_generation + ?1 WHERE singleton = 1 RETURNING generation",
+        [content_changed],
         |row| row.get(0),
     )?;
     transaction.execute(
-        "INSERT INTO change_batch(generation,created_ms,mode,domains_json) VALUES (?1,?2,?3,?4)",
+        "INSERT INTO change_batch(generation,created_ms,mode,domains_json,items_json) VALUES (?1,?2,?3,?4,?5)",
         params![
             generation,
-            chrono::Utc::now().timestamp_millis(),
+            crate::time::epoch_millis(jiff::Timestamp::now()),
             if reset { "reset" } else { "items" },
             serde_json::to_string(domains)?,
+            serde_json::to_string(&items)?,
         ],
     )?;
-    if !reset {
-        let mut insert = transaction.prepare_cached(
-            "INSERT INTO change_item(generation,item_uuid,item_type,operation,revision_uuid)
-             VALUES (?1,?2,?3,?4,?5)",
-        )?;
-        for change in changes {
-            insert.execute(params![
-                generation,
-                change.id,
-                change.item_type.as_str(),
-                match change.operation {
-                    ChangeOperation::Upsert => "upsert",
-                    ChangeOperation::Delete => "delete",
-                },
-                change.revision,
-            ])?;
-        }
-    }
     Ok(generation)
+}
+
+/// The newest committed generation. Change notifications carry only this; the
+/// batches themselves are read through `read_changes`.
+pub(super) fn head(connection: &Connection) -> Result<ChangeCursor> {
+    Ok(connection.query_row(
+        "SELECT change_epoch,generation FROM project_state WHERE singleton = 1",
+        [],
+        |row| {
+            Ok(ChangeCursor {
+                epoch: row.get(0)?,
+                generation: row.get::<_, i64>(1)?.to_string(),
+            })
+        },
+    )?)
 }
 
 impl Store {
@@ -99,7 +118,7 @@ impl Store {
                 return Ok(baseline(epoch, current, true));
             }
             let mut statement = transaction.prepare_cached(
-                "SELECT generation,mode,domains_json FROM change_batch
+                "SELECT generation,mode,domains_json,items_json FROM change_batch
                  WHERE generation > ?1 ORDER BY generation LIMIT ?2",
             )?;
             let mut rows = statement.query(params![generation, BATCH_LIMIT])?;
@@ -109,11 +128,12 @@ impl Store {
                 last = row.get(0)?;
                 let mode: String = row.get(1)?;
                 let domains: String = row.get(2)?;
+                let items: String = row.get(3)?;
                 batches.push(ChangeBatch {
                     generation: last.to_string(),
                     reset: mode == "reset",
                     domains: serde_json::from_str(&domains)?,
-                    items: read_items(transaction, last)?,
+                    items: serde_json::from_str(&items)?,
                 });
             }
             Ok(ReadChangesResult {
@@ -150,34 +170,6 @@ fn baseline(epoch: String, generation: i64, reset: bool) -> ReadChangesResult {
     }
 }
 
-fn read_items(transaction: &Transaction<'_>, generation: i64) -> Result<Vec<ChangedItem>> {
-    let mut statement = transaction.prepare_cached(
-        "SELECT item_uuid,item_type,operation FROM change_item WHERE generation = ?1 ORDER BY item_uuid",
-    )?;
-    let mut rows = statement.query([generation])?;
-    let mut items = Vec::new();
-    while let Some(row) = rows.next()? {
-        let item_type: String = row.get(1)?;
-        let operation: String = row.get(2)?;
-        items.push(ChangedItem {
-            id: row.get(0)?,
-            item_type: Some(serde_json::from_value(serde_json::Value::String(
-                item_type,
-            ))?),
-            operation: match operation.as_str() {
-                "upsert" => ChangeOperation::Upsert,
-                "delete" => ChangeOperation::Delete,
-                _ => {
-                    return Err(Error::Invalid(
-                        "Invalid stored change operation.".to_owned(),
-                    ));
-                }
-            },
-        });
-    }
-    Ok(items)
-}
-
 const PRUNE_BATCHES: i64 = 64;
 
 /// Remove only whole generations. A cursor at the floor can still catch up.
@@ -198,7 +190,7 @@ pub(crate) fn prune(transaction: &Transaction<'_>, before_ms: i64) -> Result<boo
     Ok(count >= PRUNE_BATCHES)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct ChangeCursor {

@@ -7,7 +7,7 @@ use super::support::{Fixture, page_content};
 use crate::structured_query::document::{Comparison, QueryDocument};
 use crate::structured_query::fixtures::{
     archived, asc, at_least, at_most, comparison, criteria, desc, exclude, field, greater_than,
-    has, label, less_than, phrase, pinned, tag, term,
+    has, label, less_than, phrase, tag, term,
 };
 use axum::http::StatusCode;
 use serde_json::json;
@@ -77,9 +77,10 @@ fn structured_literals_and_range_bounds_are_data_not_expression_syntax() {
 
 struct QueryFixture {
     api: Fixture,
-    scope: String,
     target: String,
     created: String,
+    /// Tag IDs by name.
+    tags: std::collections::HashMap<&'static str, String>,
 }
 
 impl QueryFixture {
@@ -89,45 +90,34 @@ impl QueryFixture {
             "create_property",
             json!({"key":"author","valueType":"text"}),
         );
-        let scope = api.call(
-            "create_item",
-            json!({"meta":{"type":"workspace","title":"Query corpus"},"content":{}}),
-        );
         let target = api.page("Target", "A reference destination");
+        let tags: std::collections::HashMap<_, _> = ["history", "births 1900", "science"]
+            .into_iter()
+            .map(|name| (name, api.tag(name)))
+            .collect();
         let alpha = api.call("create_item", json!({
             "meta":{"type":"page","title":"Alpha","author":"Mary Grey","priority":2},
-            "tags":["history","births/1900"], "pins":[scope["id"]],
+            "tags":[tags["history"],tags["births 1900"]],
             "content":{"document": {"type":"doc","content":[{"type":"paragraph","attrs":{"labels":["quote"]},"content":[
                 {"type":"text","text":"climate change evidence café C# "},
                 {"type":"text","text":"Source","marks":[{"type":"link","attrs":{"href":format!("/?note={}",target["id"].as_str().unwrap())}}]}
             ]}]}}
         }));
-        api.call("create_item", json!({"meta":{"type":"page","title":"Beta","author":"Robert","priority":3},"tags":["history"],"content":page_content("climate research and social change")}));
-        api.call("create_item", json!({"meta":{"type":"page","title":"Gamma","author":"Mary Grey","priority":5},"tags":["science"],"content":page_content("climate policy observations")}));
+        api.call("create_item", json!({"meta":{"type":"page","title":"Beta","author":"Robert","priority":3},"tags":[tags["history"]],"content":page_content("climate research and social change")}));
+        api.call("create_item", json!({"meta":{"type":"page","title":"Gamma","author":"Mary Grey","priority":5},"tags":[tags["science"]],"content":page_content("climate policy observations")}));
         api.call("create_item", json!({"meta":{"type":"page","state":"archived","title":"Archived"},"content":page_content("climate change archive")}));
 
         Self {
-            scope: scope["id"].as_str().unwrap().into(),
             target: target["id"].as_str().unwrap().into(),
             created: alpha["createdAt"].as_str().unwrap()[..10].into(),
             api,
+            tags,
         }
     }
 
     fn titles(&self, document: QueryDocument, sorted: bool) -> Vec<String> {
-        self.titles_in_scope(document, sorted, None)
-    }
-
-    fn titles_in_scope(
-        &self,
-        document: QueryDocument,
-        sorted: bool,
-        scope: Option<&str>,
-    ) -> Vec<String> {
-        let document = self.validate_document(document, scope);
-        let result = self
-            .api
-            .call("query_items", json!({"query":document,"pinScopeId":scope}));
+        let document = self.validate_document(document);
+        let result = self.api.call("query_items", json!({"query":document}));
         let mut titles = result["items"]
             .as_array()
             .unwrap()
@@ -140,11 +130,10 @@ impl QueryFixture {
         titles
     }
 
-    fn validate_document(&self, document: QueryDocument, scope: Option<&str>) -> QueryDocument {
-        let validation = self.api.call(
-            "validate_query",
-            json!({"document":document,"pinScopeId":scope}),
-        );
+    fn validate_document(&self, document: QueryDocument) -> QueryDocument {
+        let validation = self
+            .api
+            .call("validate_query", json!({"document":document}));
         assert_eq!(validation["valid"], true, "{document:?}: {validation}");
         document
     }
@@ -169,10 +158,10 @@ fn complete_condition_baseline_preserves_native_membership_and_order() {
             criteria([term("climate"), exclude(term("research"))]),
             &["Alpha", "Gamma"],
         ),
-        (criteria([tag("history")]), &["Alpha", "Beta"]),
-        (criteria([tag("births/1900")]), &["Alpha"]),
+        (criteria([tag(&f.tags["history"])]), &["Alpha", "Beta"]),
+        (criteria([tag(&f.tags["births 1900"])]), &["Alpha"]),
         (
-            criteria([exclude(tag("science"))]),
+            criteria([exclude(tag(&f.tags["science"]))]),
             &["Alpha", "Beta", "Target"],
         ),
         (criteria([label("quote")]), &["Alpha"]),
@@ -198,8 +187,6 @@ fn complete_condition_baseline_preserves_native_membership_and_order() {
         ),
         (criteria([has("author")]), &["Alpha", "Beta", "Gamma"]),
         (criteria([exclude(has("author"))]), &["Target"]),
-        (criteria([pinned()]), &["Alpha"]),
-        (criteria([exclude(pinned())]), &["Beta", "Gamma", "Target"]),
         (
             criteria([field("created", "today")]),
             &["Alpha", "Beta", "Gamma", "Target"],
@@ -278,39 +265,29 @@ fn complete_condition_baseline_preserves_scopes_sorts_and_diagnostics() {
         ["Alpha", "Beta", "Gamma", "Target"]
     );
     assert_eq!(
-        f.titles_in_scope(
-            criteria([field("type", "page"), field("state", "active"), pinned()]),
-            true,
-            Some(&f.scope)
-        ),
-        ["Alpha"]
-    );
-    assert_eq!(
-        f.titles_in_scope(
-            criteria([
-                field("type", "page"),
-                field("state", "active"),
-                exclude(pinned())
-            ]),
-            true,
-            Some(&f.scope)
-        ),
-        ["Beta", "Gamma", "Target"]
-    );
-    assert_eq!(
-        f.titles_in_scope(
+        f.titles(
             criteria([field("type", "page"), field("state", "active")]).sorted([desc("priority")]),
-            false,
-            Some(&f.scope)
+            false
         ),
-        ["Alpha", "Gamma", "Beta", "Target"]
+        ["Gamma", "Beta", "Alpha", "Target"]
     );
     let mut expected = crate::domain::project::named_items::list(f.api.root.path(), "property")
         .unwrap()
         .into_iter()
         .map(|item| item["meta"]["title"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    expected.extend(["All notes".to_owned(), "Query corpus".to_owned()]);
+    // Tag records are items too, titled with their names.
+    expected.extend(
+        [
+            "All notes",
+            "Today",
+            "Writing",
+            "births 1900",
+            "history",
+            "science",
+        ]
+        .map(str::to_owned),
+    );
     expected.sort();
     assert_eq!(
         f.titles(criteria([exclude(field("type", "page"))]), true),
@@ -474,12 +451,13 @@ fn date_comparisons_validate_calendar_values_and_resolve_relative_boundaries() {
         );
     }
     for relative in ["today", "yesterday", "last_7d"] {
+        use jiff::ToSpan;
+        let today = crate::time::utc_date(jiff::Timestamp::now());
         let boundary = match relative {
-            "today" => chrono::Utc::now(),
-            "yesterday" => chrono::Utc::now() - chrono::Duration::days(1),
-            _ => chrono::Utc::now() - chrono::Duration::days(6),
+            "today" => today,
+            "yesterday" => today - 1.days(),
+            _ => today - 6.days(),
         }
-        .format("%Y-%m-%d")
         .to_string();
         for operator in [
             Comparison::Gt,
@@ -536,8 +514,8 @@ fn date_comparisons_validate_calendar_values_and_resolve_relative_boundaries() {
 #[test]
 fn passage_membership_is_scoped_in_rust_before_counts_and_paging() {
     let f = QueryFixture::new();
-    f.api.call("create_item",json!({"meta":{"type":"page","title":"Another labelled page"},"tags":["science"],"content":{"document": {"type":"doc","content":[{"type":"paragraph","attrs":{"labels":["quote"]},"content":[{"type":"text","text":"Another quote"}]}]}}}));
-    let query = criteria([field("type", "page"), tag("history")]);
+    f.api.call("create_item",json!({"meta":{"type":"page","title":"Another labelled page"},"tags":[f.tags["science"]],"content":{"document": {"type":"doc","content":[{"type":"paragraph","attrs":{"labels":["quote"]},"content":[{"type":"text","text":"Another quote"}]}]}}}));
+    let query = criteria([field("type", "page"), tag(&f.tags["history"])]);
     let result = f.api.call(
         "query_label_passages",
         json!({"label":"quote","query":query,"limit":1}),
@@ -552,7 +530,7 @@ fn passage_membership_is_scoped_in_rust_before_counts_and_paging() {
     assert_eq!(next["items"], json!([]));
     let none = f.api.call(
         "query_label_passages",
-        json!({"label":"quote","query":criteria([tag("missing")]),"limit":1}),
+        json!({"label":"quote","query":criteria([tag("01a0e2a0-0000-7000-8000-00000000dead")]),"limit":1}),
     );
     assert_eq!(none["count"], 0);
 }

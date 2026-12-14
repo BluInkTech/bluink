@@ -29,6 +29,8 @@ mod live;
 use crate::records::drafts::{self as request, MergeDraftRequest, MergeDraftResult};
 
 #[cfg(test)]
+mod gates;
+#[cfg(test)]
 mod tests;
 
 #[derive(Deserialize)]
@@ -77,7 +79,6 @@ pub(crate) struct ResolveDecisionRequest {
     pub(super) id: String,
     pub(super) expected: Expected,
     pub(super) selection: Selection,
-    pub(super) device: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,15 +97,7 @@ pub(crate) struct ResolveDecisionResult {
 impl Application {
     pub(crate) fn decision_count(&self) -> Result<usize> {
         self.database()?
-            .read(|tx| {
-                let count: i64 = tx.query_row(
-                    "SELECT count(*) FROM decision_projection WHERE resolved=0",
-                    [],
-                    |row| row.get(0),
-                )?;
-                usize::try_from(count)
-                    .map_err(|_| crate::store::Error::corrupt("Invalid decision count"))
-            })
+            .read(crate::store::reads::decisions::count)
             .map_err(Into::into)
     }
 
@@ -113,10 +106,13 @@ impl Application {
         if let Some(id) = &request.target_id {
             ItemId::try_from(id.as_str()).map_err(invalid_request)?;
         }
-        let values=self.database()?.read(|tx| {
-            let sql=if request.target_id.is_some(){"SELECT i.uuid FROM entity target JOIN decision_target dt ON dt.target_id=target.id JOIN item i ON i.id=dt.decision_id WHERE target.uuid=?1 ORDER BY i.uuid"}else{"SELECT i.uuid FROM decision_projection d JOIN item i ON i.id=d.item_id WHERE d.resolved=0 ORDER BY i.uuid"};
-            let ids=tx.prepare(sql)?.query_map(rusqlite::params_from_iter(request.target_id.iter()),|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            ids.iter().map(|id|crate::store::item::read(tx,id,true)?.ok_or(crate::store::Error::NotFound)).collect::<crate::store::Result<Vec<_>>>()
+        let values = self.database()?.read(|tx| {
+            crate::store::reads::decisions::open_ids(tx, request.target_id.as_deref())?
+                .iter()
+                .map(|id| {
+                    crate::store::item::read(tx, id, true)?.ok_or(crate::store::Error::NotFound)
+                })
+                .collect::<crate::store::Result<Vec<_>>>()
         })?;
         Ok(DecisionsResult {
             decisions: values
@@ -131,6 +127,7 @@ impl Application {
             return self.preview_file_decision(request);
         }
         let _operation = self.begin_operation()?;
+        let device_id = self.history.device_id().map_err(internal_error)?;
         inspect(self.database()?.as_ref(), |tx| {
             let capture = live::Live(tx);
             let expected = resolve::preview(&request.id, &capture).map_err(resolve_error)?;
@@ -166,7 +163,7 @@ impl Application {
                         Resolution {
                             selection: *selection,
                             resolved_at: now(),
-                            device: "preview".to_owned(),
+                            device: device_id.clone(),
                         },
                         &capture,
                         &config,
@@ -194,6 +191,7 @@ impl Application {
             return self.resolve_file_decision(request);
         }
         let _operation = self.begin_operation()?;
+        let device_id = self.history.device_id().map_err(internal_error)?;
         let store = self.database()?;
         // The plan reads more items than it writes, so it needs an unchanged
         // project. Unrelated saves only prompt a fresh plan; a stale preview
@@ -210,7 +208,7 @@ impl Application {
                         &request.expected,
                         Resolution {
                             selection: request.selection,
-                            device: request.device.clone(),
+                            device: device_id.clone(),
                             resolved_at: now(),
                         },
                         &capture,
@@ -254,6 +252,7 @@ impl Application {
                         replacements,
                         deletes,
                         Vec::new(),
+                        Vec::new(),
                         assets,
                     )?,
                     plan,
@@ -292,13 +291,13 @@ impl Application {
         }
         if request.device.trim().is_empty() || request.device.len() > 256 {
             return Err(invalid_request(
-                "A draft needs a device name of up to 256 bytes.",
+                "A draft needs a browser client identifier of up to 256 bytes.",
             ));
         }
         let hash = project::submissions::hash(&request).map_err(invalid_request)?;
         let store = self.database()?;
-        // Identity, receipt, timezone and patch base share one read snapshot.
-        let (local_id, replayed, timezone, base) = store.read(|tx| {
+        // Identity, receipt and timezone share one read snapshot.
+        let (local_id, replayed, timezone) = store.read(|tx| {
             let local_id: i64 = tx
                 .query_row(
                     "SELECT id FROM entity WHERE uuid=?1",
@@ -310,35 +309,26 @@ impl Application {
             let replayed =
                 crate::store::receipts::replay(tx, &submission(&request, local_id, &hash))?;
             if replayed.is_some() {
-                return Ok((local_id, replayed, None, None));
+                return Ok((local_id, replayed, None));
             }
             let config = crate::store::project::read_config(tx)?;
             let timezone = config["analytics"]["timezone"].as_str().map(str::to_owned);
-            let base = crate::store::draft::read_base(tx, &request)?;
-            Ok((local_id, None, timezone, base))
+            Ok((local_id, None, timezone))
         })?;
         if let Some(outcome) = replayed {
             return serde_json::from_value(outcome).map_err(internal_error);
         }
-        let timezone = super::clock::timezone(
-            timezone
-                .as_deref()
-                .ok_or_else(|| invalid_request("Project has no timezone."))?,
-        )?;
-        let day = super::clock::activity_date(chrono::Utc::now(), timezone);
-        if let Some(prepared) =
-            crate::store::draft::prepare(base, &request, timezone.name(), &hash)?
-        {
-            let activity_day = day.clone();
-            if let Some(result) = store.write(move |tx| prepared.apply(tx, &activity_day))? {
-                return serde_json::from_value(result).map_err(internal_error);
-            }
-        }
+        let timezone = timezone
+            .as_deref()
+            .ok_or_else(|| invalid_request("Project has no timezone."))?;
+        let day =
+            super::clock::activity_date(jiff::Timestamp::now(), &super::clock::timezone(timezone)?);
+        let device_id = self.history.device_id().map_err(internal_error)?;
         // A concurrent save can cross the preparation boundary. Retry against its
         // committed revision, then let the client replay the same submission if busy.
         for _ in 0..3 {
             let prepared = inspect(&store, |tx| {
-                prepare_reconciliation(tx, &request, local_id, timezone.name())
+                prepare_reconciliation(tx, &request, local_id, timezone, &device_id)
             })?;
             let receipt = OwnedSubmission {
                 item: local_id,
@@ -361,16 +351,6 @@ impl Application {
                 } = prepared;
                 if read_generation(tx)? != generation {
                     return Ok(None);
-                }
-                if !crate::store::maintenance::base_is_admissible(
-                    tx,
-                    key.item,
-                    key.base,
-                    chrono::Utc::now().timestamp_millis(),
-                )? {
-                    return Err(crate::store::Error::Invalid(
-                        "Draft base is unavailable; keep a recovery copy".into(),
-                    ));
                 }
                 crate::store::mutations::apply(tx, &changes, &[], Some(&day))?;
                 crate::store::receipts::complete(tx, &key, &accepted, &result)?;
@@ -396,35 +376,34 @@ fn prepare_reconciliation(
     request: &MergeDraftRequest,
     local_id: i64,
     timezone: &str,
+    device_id: &str,
 ) -> Result<PreparedReconciliation> {
-    let admissible = crate::store::maintenance::base_is_admissible(
-        tx,
-        local_id,
-        &request.base_revision,
-        chrono::Utc::now().timestamp_millis(),
-    )?;
-    if !admissible {
-        return Err(invalid_request(
-            "Draft base is unavailable; keep a recovery copy",
-        ));
-    }
     let current =
         crate::store::item::read(tx, &request.id, true)?.ok_or(crate::store::Error::NotFound)?;
+    let stale;
     let base = if current["revision"] == request.base_revision {
-        current.clone()
+        &current
     } else {
-        crate::store::item::read_revision(tx, &request.id, &request.base_revision)?
-            .ok_or_else(|| invalid_request("Draft base is unavailable; keep a recovery copy"))?
+        stale = stale_base(tx, request, local_id, &current)?;
+        &stale
     };
     let config = crate::store::project::read_config(tx)?;
-    let plan = prepare_draft(request, &base, &current, &live::Live(tx), &config, timezone)
-        .map_err(invalid_request)?;
-    let authored = request.draft.expand(&base).map_err(invalid_request)?;
+    let plan = prepare_draft(
+        request,
+        base,
+        &current,
+        &live::Live(tx),
+        &config,
+        timezone,
+        device_id,
+    )
+    .map_err(invalid_request)?;
+    let authored = request.draft.expand(base).map_err(invalid_request)?;
     let unchanged = matches!(*request.draft, request::EditorDraft::DocumentPatch { .. })
-        && ["meta", "content", "tags", "pins"]
+        && ["meta", "content"]
             .iter()
             .all(|field| authored[field] == plan.next[field]);
-    let item = canonical_item(plan.next, true)?;
+    let item = canonical_item(crate::store::edges::with_tags(tx, plan.next)?, true)?;
     let accepted = item.version.clone();
     let result = if unchanged {
         MergeDraftResult::Ack {
@@ -461,6 +440,26 @@ fn prepare_reconciliation(
     })
 }
 
+/// SQLite keeps no old versions, so a stale editor sends the base it started
+/// from. It is accepted only if it is exactly what that revision held.
+fn stale_base(
+    tx: &rusqlite::Transaction<'_>,
+    request: &MergeDraftRequest,
+    local_id: i64,
+    current: &Value,
+) -> Result<Value> {
+    let unavailable = || invalid_request("Draft base is unavailable; keep a recovery copy");
+    let submitted = request.base.as_ref().ok_or_else(unavailable)?;
+    let mut base = current.clone();
+    base["revision"] = json!(request.base_revision);
+    base["meta"] = serde_json::to_value(&submitted.meta).map_err(internal_error)?;
+    base["content"] = serde_json::to_value(&submitted.content).map_err(internal_error)?;
+    if !crate::store::item::base_matches(tx, local_id, &request.base_revision, &base)? {
+        return Err(unavailable());
+    }
+    Ok(base)
+}
+
 fn inspect<T>(
     store: &crate::store::Store,
     action: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
@@ -476,7 +475,7 @@ fn read_generation(tx: &rusqlite::Transaction<'_>) -> crate::store::Result<i64> 
     )?)
 }
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::time::format_millis(jiff::Timestamp::now())
 }
 fn submission<'a>(
     request: &'a MergeDraftRequest,
@@ -580,6 +579,7 @@ fn prepare_draft(
     capture: &dyn Snapshot,
     config: &Value,
     timezone: &str,
+    device_id: &str,
 ) -> std::result::Result<DraftPlan, String> {
     crate::store::commands::with_authoring_values(|values| {
         let draft = draft_input(request, base, current, timezone)?;
@@ -588,7 +588,7 @@ fn prepare_draft(
             base_epoch: format!("revision:{}", request.base_revision),
             left: Source::Draft {
                 submission_id: request.submission_id.clone(),
-                device: request.device.clone(),
+                device: device_id.to_owned(),
             },
             right: Source::Revision {
                 revision: current["revision"]

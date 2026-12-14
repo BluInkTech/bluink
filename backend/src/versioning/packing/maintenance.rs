@@ -19,7 +19,7 @@ const MERGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Call with the same process/worker exclusion used for checkpoints. This only
 /// replaces verified loose objects with packed copies: no reachability pruning,
-/// reflog expiry, LFS traversal, or reference updates occur.
+/// reflog expiry, attachment traversal, or reference updates occur.
 pub(in crate::versioning) fn maintain(
     repo: &Repository,
     cancelled: impl Fn() -> bool,
@@ -363,18 +363,18 @@ mod tests {
     }
 
     #[test]
-    fn pack_failure_preserves_loose_objects_and_never_visits_lfs() {
+    fn pack_failure_preserves_loose_objects_and_never_visits_local_assets() {
         let (_temporary, repo) = super::super::tests::repository();
         let objects = seed(&repo, LOOSE_THRESHOLD + 1);
-        let lfs = repo.path().join("lfs/objects/00");
-        fs::create_dir_all(&lfs).unwrap();
-        fs::write(lfs.join("keep"), b"asset").unwrap();
+        let assets = repo.path().join("assets/00");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("keep"), b"asset").unwrap();
         let pack = repo.path().join("objects/pack");
         fs::remove_dir(&pack).unwrap();
         fs::write(&pack, b"blocked").unwrap();
         assert!(maintain(&repo, || false).is_err());
         assert!(objects.iter().all(|(_, path)| path.is_file()));
-        assert_eq!(fs::read(lfs.join("keep")).unwrap(), b"asset");
+        assert_eq!(fs::read(assets.join("keep")).unwrap(), b"asset");
     }
 
     /// One pack per object, with no loose copy left behind.

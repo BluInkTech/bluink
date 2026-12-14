@@ -7,7 +7,9 @@ mod analytics;
 mod catalogue;
 mod catalogue_writes;
 mod commands;
+mod dashboards;
 mod exports;
+mod folders;
 mod history;
 mod history_session;
 mod item_writes;
@@ -40,7 +42,7 @@ impl TestProject {
     fn application(&self) -> Application {
         let root = self.0.path().join("project");
         Application::new(ApplicationOptions {
-            workspace_template_path: concat!(
+            starter_path: concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/resources/workspace-starter.json"
             )
@@ -82,37 +84,67 @@ fn initialization_and_shutdown_update_application_lifecycle() {
 }
 
 #[test]
-fn runtime_workspace_preset_is_shared_by_bootstrap_and_new_workspaces() {
-    let project = TestProject::new("runtime-workspace-preset");
-    let mut template = crate::domain::project::workspace::initial_content();
-    template["widgets"] = json!([{
-        "id": uuid::Uuid::now_v7().to_string(),
-        "title": "My reading desk",
-        "topBar": true,
-        "home": {"span": 12, "hidden": true},
-        "config": {"kind": "layout", "mode": "table", "query": {"version": 1, "clauses": [], "sort": []}},
-    }]);
-    let template_path = project.0.path().join("starter.json");
-    std::fs::write(&template_path, serde_json::to_vec(&template).unwrap()).unwrap();
+fn the_packaged_starter_makes_all_notes_and_the_dashboards_inside_it() {
+    let project = TestProject::new("runtime-starter");
+    let starter = json!({
+        "folder": {"title": "All notes", "query": {"version": 1, "clauses": [], "sort": []}},
+        "dashboards": [
+            {"title": "My reading desk", "widgets": [{"config": {"kind": "writing_goal"}}]},
+            {"title": "Later", "description": "For another day.", "widgets": []}
+        ]
+    });
+    let starter_path = project.0.path().join("starter.json");
+    std::fs::write(&starter_path, serde_json::to_vec(&starter).unwrap()).unwrap();
     let mut options = project.application().options.clone();
-    options.workspace_template_path = template_path.to_string_lossy().into_owned();
+    options.starter_path = starter_path.to_string_lossy().into_owned();
     let app = Application::new(options).unwrap();
     app.initialize_sync().unwrap();
-    let main = crate::domain::project::config::read_default_workspace(&app.root).unwrap();
-    let created = execute(
-        &app,
-        "create_item",
-        json!({"meta":{"type":"workspace","title":"Reading"}}),
-    )
-    .unwrap();
-    for workspace in [&main, &created] {
-        let widgets = workspace["content"]["widgets"].as_array().unwrap();
-        assert_eq!(widgets.len(), 1);
-        assert_eq!(widgets[0]["title"], "My reading desk");
+    let folders = execute(&app, "list_smart_folders", json!({})).unwrap();
+    let folders = folders.as_array().unwrap();
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0]["builtin"], "all_notes");
+    assert!(folders[0].get("layout").is_none());
+    let dashboards = execute(&app, "list_dashboards", json!({})).unwrap();
+    // All notes opens on the starter's first dashboard.
+    assert_eq!(folders[0]["defaultDashboardId"], dashboards[0]["id"]);
+    let titles: Vec<_> = dashboards
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|dashboard| dashboard["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["My reading desk", "Later"]);
+    assert_eq!(dashboards[1]["description"], "For another day.");
+    // The starter's dashboards are inside All notes, so their widgets name
+    // no folder.
+    for dashboard in dashboards.as_array().unwrap() {
+        assert_eq!(dashboard["folderId"], folders[0]["id"]);
     }
-    assert_ne!(
-        main["content"]["widgets"][0]["id"],
-        created["content"]["widgets"][0]["id"]
+    assert!(dashboards[0]["widgets"][0].get("folderId").is_none());
+    let context = execute(&app, "read_project_context", json!({})).unwrap();
+    assert_eq!(context["allNotesId"], folders[0]["id"]);
+    assert_eq!(
+        context["startPage"],
+        json!({"kind": "dashboard", "id": dashboards[0]["id"]})
+    );
+    app.stop_sync().unwrap();
+    project.close().unwrap();
+    // A starter without dashboards starts on All notes, which has no
+    // default dashboard.
+    let project = TestProject::new("runtime-starter-bare");
+    let starter = json!({"folder": {"title": "All notes", "query": {"version": 1, "clauses": [], "sort": []}}});
+    let starter_path = project.0.path().join("starter.json");
+    std::fs::write(&starter_path, serde_json::to_vec(&starter).unwrap()).unwrap();
+    let mut options = project.application().options.clone();
+    options.starter_path = starter_path.to_string_lossy().into_owned();
+    let app = Application::new(options).unwrap();
+    app.initialize_sync().unwrap();
+    let folders = execute(&app, "list_smart_folders", json!({})).unwrap();
+    assert!(folders[0].get("defaultDashboardId").is_none());
+    let context = execute(&app, "read_project_context", json!({})).unwrap();
+    assert_eq!(
+        context["startPage"],
+        json!({"kind": "folder", "id": folders[0]["id"]})
     );
     app.stop_sync().unwrap();
     project.close().unwrap();
@@ -246,6 +278,14 @@ fn execute(app: &Application, name: &str, body: Value) -> Result<Value> {
     serde_json::to_value(app.execute(request)?).map_err(error::internal_error)
 }
 
+/// Creates a tag named `name` and returns its ID.
+fn create_tag(app: &Application, name: &str) -> String {
+    execute(app, "create_tag", serde_json::json!({ "name": name })).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -255,12 +295,13 @@ fn application_mutations_preserve_revisions_and_canonical_fields_without_an_inde
     let project = TestProject::new("mutation-contract");
     let app = project.application();
     app.initialize_sync().unwrap();
+    let [research, changed_tag] = ["Research", "Changed"].map(|name| create_tag(&app, name));
     let created = execute(
         &app,
         "create_item",
         json!({
             "meta": {"type": "page", "title": "Original"},
-            "tags": ["research"],
+            "tags": [research],
             "content": {"document": {"type": "doc", "content": [{"type": "paragraph",
                 "content": [{"type": "text", "text": "Original prose"}]}]}}
         }),
@@ -279,7 +320,7 @@ fn application_mutations_preserve_revisions_and_canonical_fields_without_an_inde
         }),
     )
     .unwrap();
-    assert_eq!(changed["tags"], json!(["research"]));
+    assert_eq!(changed["tags"], json!([research]));
     assert!(matches!(
         execute(
             &app,
@@ -301,40 +342,46 @@ fn application_mutations_preserve_revisions_and_canonical_fields_without_an_inde
     .unwrap();
     assert_eq!(meta["content"], json!({}));
     assert_eq!(meta["tags"], created["tags"]);
+    // Tags are edges beside the note: setting them keeps its revision.
     let tagged = execute(
         &app,
         "set_item_tags",
-        json!({
-            "id": id, "version": meta["version"], "tags": ["changed"]
-        }),
+        json!({"id": id, "tags": [changed_tag]}),
     )
     .unwrap();
-    assert_eq!(tagged["content"], created["content"]);
-    assert_eq!(tagged["meta"]["title"], "Metadata");
+    assert_eq!(tagged, json!({"id": id, "tags": [changed_tag]}));
+    let read = execute(&app, "read_item", json!({"id": id})).unwrap();
+    assert_eq!(read["version"], meta["version"]);
+    assert_eq!(read["tags"], json!([changed_tag]));
+    assert!(matches!(
+        execute(
+            &app,
+            "update_item",
+            json!({
+                "id": id, "version": meta["version"], "tags": [research],
+                "meta": {"title": "Retagged"}, "content": created["content"]
+            })
+        ),
+        Err(ApplicationError::InvalidRequest(_))
+    ));
     let task = execute(
         &app,
         "mutate_note_task",
         json!({
-            "noteId": id, "version": tagged["version"],
+            "noteId": id, "version": meta["version"],
             "change": {"kind": "create", "text": "Review this"}
         }),
     )
     .unwrap();
     assert_eq!(task["content"]["text"], "Review this");
-    let pin = execute(
-        &app,
-        "set_note_pin",
-        json!({
-            "noteId": id, "version": tagged["version"], "pinned": true,
-            "scopeId":execute(&app,"read_workspace_context",json!({})).unwrap()["defaultWorkspace"]["id"]
-        }),
-    )
-    .unwrap();
-    assert_eq!(pin["pinned"], true);
-    assert!(pin["version"].is_string());
     assert_eq!(
-        execute(&app, "delete_item", json!({"id": id})).unwrap(),
-        json!({"deleted": true})
+        execute(
+            &app,
+            "update_item_meta",
+            json!({"id":id,"version":meta["version"],"meta":{"state":"archived"}})
+        )
+        .unwrap()["meta"]["state"],
+        "archived"
     );
     let canonical = crate::store::snapshots::read_project_item(&app.root, id)
         .unwrap()
@@ -370,12 +417,13 @@ fn typed_queries_observe_commits_and_preserve_domain_errors() {
     let app = project.application();
     app.initialize_sync().unwrap();
     let id = "00000000-0000-7000-8000-000000000211";
+    let research = create_tag(&app, "Research");
     let first = crate::application::item_writes::write_item_input(
         &app.root,
         json!({
             "id": id,
             "meta": {"type": "page", "title": "Typed query fixture"},
-            "tags": ["research"],
+            "tags": [research],
             "content": {"document": {"type": "doc", "content": [{
                 "type": "paragraph", "attrs": {"labels": ["review"]},
                 "content": [{"type": "text", "text": "Initial searchable paragraph"}]
@@ -458,6 +506,7 @@ fn empty_application_queries_return_empty_results_and_keep_validation() {
             json!({"items": [], "count": 0}),
         ),
         ("list_facets", json!({}), json!([])),
+        ("list_tags", json!({}), json!([])),
         ("read_facet_counts", json!({"kind": "tag"}), json!([])),
     ] {
         assert_eq!(execute(&app, name, body).unwrap(), expected);
@@ -466,7 +515,6 @@ fn empty_application_queries_return_empty_results_and_keep_validation() {
         ("query_note_tasks", json!({"status": "invalid"})),
         ("query_note_tasks", json!({"status": "open", "limit": 0})),
         ("read_facet_counts", json!({"kind": "invalid"})),
-        ("list_facets", json!({"kind": "invalid"})),
         (
             "read_calendar_buckets",
             json!({"field": "title",

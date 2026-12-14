@@ -17,7 +17,6 @@ pub(crate) struct AnalyticsRequest {
     start_date: Option<String>,
     end_date: Option<String>,
     query: Option<QueryDocument>,
-    pin_scope_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -27,7 +26,6 @@ pub(crate) struct AnalyticsRequest {
 pub(crate) struct DayDetailsRequest {
     date: String,
     query: Option<QueryDocument>,
-    pin_scope_id: Option<String>,
 }
 
 #[expect(
@@ -44,16 +42,12 @@ impl Application {
             .read(|tx| {
                 let timezone = reads::timezone(tx)?;
                 let end = request.end_date.clone().unwrap_or_else(|| {
-                    chrono::Utc::now()
-                        .with_timezone(&timezone)
-                        .format("%Y-%m-%d")
-                        .to_string()
+                    super::clock::activity_date(jiff::Timestamp::now(), &timezone)
                 });
                 reads::analytics::dashboard(
                     tx,
                     &reads::collections::Scope {
                         document: request.query.as_ref(),
-                        pin_scope_id: request.pin_scope_id.as_deref(),
                         timezone,
                         limit: 1,
                         offset: 0,
@@ -75,7 +69,6 @@ impl Application {
                     tx,
                     &reads::collections::Scope {
                         document: request.query.as_ref(),
-                        pin_scope_id: request.pin_scope_id.as_deref(),
                         timezone: reads::timezone(tx)?,
                         limit: 1,
                         offset: 0,

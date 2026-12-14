@@ -2,7 +2,6 @@
 // Copyright (c) 2023–2026 BluInk
 use super::{
     Application,
-    collections::EmptyRequest,
     error::{Result, internal_error, internal_message},
 };
 use std::{sync::Arc, thread::JoinHandle, time::Duration};
@@ -44,7 +43,7 @@ impl Application {
                     match application.history.claim_automatic_sync() { Ok(true)=>{
                         // Operational failures are retained in status for the UI.
                         // Local writing and periodic checkpoints remain available.
-                        let _ = application.sync_project(EmptyRequest {});
+                        let _ = application.sync_automatically();
                     },Ok(false)=>{},Err(error)=>tracing::warn!(operation="sync.schedule",%error,"Automatic sync could not check the project") }
                 }
             })

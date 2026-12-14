@@ -21,13 +21,19 @@ fn removed_property_on_archived_pages_disappears_from_capabilities() {
             json!({"meta":{"type":"page","title":value,(key):value},"content":page_content(value)}),
         )
     });
-    f.call("delete_item", json!({"id":pages[0]["id"]}));
+    f.call(
+        "update_item_meta",
+        json!({"id":pages[0]["id"],"version":pages[0]["version"],"meta":{"state":"archived"}}),
+    );
     f.error(
         "remove_property",
         json!({"key":key}),
         StatusCode::BAD_REQUEST,
     );
-    f.call("delete_item", json!({"id":pages[1]["id"]}));
+    f.call(
+        "update_item_meta",
+        json!({"id":pages[1]["id"],"version":pages[1]["version"],"meta":{"state":"archived"}}),
+    );
     f.call("remove_property", json!({"key":key}));
     let capabilities = f.call("read_query_capabilities", json!({}));
     assert!(
@@ -175,26 +181,32 @@ fn catalogue_mutations_refresh_schema_and_facets_and_distinguish_storage_errors(
             .as_bool()
             .unwrap()
     );
-    for kind in ["tag", "label"] {
-        assert_eq!(f.call("list_facets", json!({"kind":kind})), json!([]));
-        let facet = f.call(
-            "create_facet",
-            json!({"kind":kind,"key":"test_declaration"}),
-        );
-        assert_eq!(
-            facet,
-            json!({"kind":kind,"key":"test_declaration","usageCount":0,"inferred":false})
-        );
-        assert_eq!(f.call("list_facets", json!({"kind":kind})), json!([facet]));
-        assert_eq!(
-            f.call(
-                "remove_facet",
-                json!({"kind":kind,"key":"test_declaration"})
-            ),
-            json!({"removed":true})
-        );
-        assert_eq!(f.call("list_facets", json!({"kind":kind})), json!([]));
-    }
+    assert_eq!(f.call("list_facets", json!({})), json!([]));
+    let facet = f.call("create_facet", json!({"key":"test_declaration"}));
+    assert_eq!(
+        facet,
+        json!({"key":"test_declaration","usageCount":0,"inferred":false})
+    );
+    assert_eq!(f.call("list_facets", json!({})), json!([facet]));
+    assert_eq!(
+        f.call("relabel_paragraphs", json!({"from":"test_declaration"})),
+        json!({"items":0})
+    );
+    assert_eq!(f.call("list_facets", json!({})), json!([]));
+    assert_eq!(f.call("list_tags", json!({})), json!([]));
+    let tag = f.call("create_tag", json!({"name":"Test declaration"}));
+    assert_eq!(tag["name"], "Test declaration");
+    assert_eq!(
+        f.call("list_tags", json!({})),
+        json!([{"id":tag["id"],"name":"Test declaration","usageCount":0,"inferred":false}])
+    );
+    let renamed = f.call("rename_tag", json!({"id":tag["id"],"name":"Renamed"}));
+    assert_eq!(renamed, json!({"id":tag["id"],"name":"Renamed"}));
+    assert_eq!(
+        f.call("remove_tag", json!({"id":tag["id"]})),
+        json!({"removed":true})
+    );
+    assert_eq!(f.call("list_tags", json!({})), json!([]));
     for (name, body) in [
         (
             "create_property",
@@ -210,8 +222,14 @@ fn catalogue_mutations_refresh_schema_and_facets_and_distinguish_storage_errors(
         ),
         ("remove_property", json!({"key":"missing"})),
         ("remove_property", json!({"key":"status"})),
-        ("create_facet", json!({"kind":"unknown","key":"example"})),
-        ("remove_facet", json!({"kind":"tag","key":"missing"})),
+        ("create_facet", json!({"key":"Bad Key"})),
+        ("relabel_paragraphs", json!({"from":"missing"})),
+        ("create_tag", json!({"name":"#hash"})),
+        (
+            "rename_tag",
+            json!({"id":"01a0e2a0-0000-7000-8000-00000000dead","name":"Missing"}),
+        ),
+        ("remove_tag", json!({"id":"not-an-id"})),
     ] {
         f.error(name, body, StatusCode::BAD_REQUEST);
     }
@@ -219,16 +237,16 @@ fn catalogue_mutations_refresh_schema_and_facets_and_distinguish_storage_errors(
         "create_property",
         json!({"key":"used_field","valueType":"text"}),
     );
-    f.call("create_facet", json!({"kind":"tag","key":"used_tag"}));
-    f.call("create_item",json!({"meta":{"type":"page","title":"Usage guard","used_field":"value"},"tags":["used_tag"],"content":page_content("")}));
+    let used_tag = f.tag("Used tag");
+    f.call("create_item",json!({"meta":{"type":"page","title":"Usage guard","used_field":"value"},"tags":[used_tag],"content":page_content("")}));
     f.error(
         "remove_property",
         json!({"key":"used_field"}),
         StatusCode::BAD_REQUEST,
     );
     f.error(
-        "remove_facet",
-        json!({"kind":"tag","key":"used_tag"}),
+        "remove_tag",
+        json!({"id":used_tag}),
         StatusCode::BAD_REQUEST,
     );
     let store = crate::store::Store::shared(f.root.path()).unwrap();
@@ -251,7 +269,7 @@ fn catalogue_mutations_refresh_schema_and_facets_and_distinguish_storage_errors(
             .iter()
             .any(|field| field["key"] == "used_field")
     );
-    let view = f.call("read_workspace_context", json!({}))["defaultWorkspace"].clone();
+    let context = f.call("read_project_context", json!({}));
     let config = store
         .write(|tx| {
             let old: String = tx.query_row(
@@ -267,7 +285,7 @@ fn catalogue_mutations_refresh_schema_and_facets_and_distinguish_storage_errors(
         })
         .unwrap();
     f.error(
-        "read_workspace_context",
+        "read_project_context",
         json!({}),
         StatusCode::INTERNAL_SERVER_ERROR,
     );
@@ -280,8 +298,5 @@ fn catalogue_mutations_refresh_schema_and_facets_and_distinguish_storage_errors(
             Ok(())
         })
         .unwrap();
-    assert_eq!(
-        f.call("read_workspace_context", json!({}))["defaultWorkspace"],
-        view
-    );
+    assert_eq!(f.call("read_project_context", json!({})), context);
 }

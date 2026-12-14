@@ -252,7 +252,7 @@ pub(super) fn item_choice(
         .read(&proposal.target)
         .map_err(ResolveError::Invalid)?
         .ok_or_else(|| ResolveError::Stale("Target disappeared".into()))?;
-    let widget_order = before["meta"]["type"] == "workspace"
+    let widget_order = before["meta"]["type"] == "dashboard"
         && proposal.kind == crate::domain::merge::model::DecisionKind::Position
         && proposal.location
             == crate::domain::merge::model::Location::default()
@@ -365,14 +365,6 @@ fn assemble_target(
         // assemble_item accepts a partial edit; this is an exact field patch.
         // Preserve explicit removal rather than reintroducing old metadata.
         target["meta"] = after["meta"].clone();
-        for key in ["tags", "pins"] {
-            if after.get(key).is_none() {
-                target
-                    .as_object_mut()
-                    .ok_or_else(|| ResolveError::Invalid("Invalid target envelope".into()))?
-                    .remove(key);
-            }
-        }
         crate::domain::project::item::validate_item(
             &target,
             after["id"]

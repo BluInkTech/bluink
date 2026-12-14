@@ -148,6 +148,7 @@ impl Application {
             format: request.format,
             start: request.start,
             page: None,
+            draft: None,
         };
         self.exports
             .create_theme_preview(self.export_context(), export, source)

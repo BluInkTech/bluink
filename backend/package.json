@@ -1,6 +1,6 @@
 {
 	"name": "bluink",
-	"version": "26.11.16-alpha",
+	"version": "26.12.2-alpha",
 	"description": "Structured writing & self-publishing application",
 	"private": true,
 	"type": "module",

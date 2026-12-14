@@ -86,7 +86,7 @@ fn storage(error: crate::store::Error) -> Error {
 /// Publications that use each theme, keyed by theme ID.
 fn usages(root: &Path) -> Result<BTreeMap<String, Vec<Usage>>> {
     Store::shared(root).and_then(|store|store.read(|tx| {
-        let mut statement=tx.prepare("SELECT json_extract(b.content_json,'$.themeId'),i.uuid,i.title,i.state='archived' FROM item i JOIN body b ON b.id=i.body_id WHERE i.type='publication' ORDER BY i.uuid")?;
+        let mut statement=tx.prepare("SELECT json_extract(b.content_json,'$.themeId'),i.uuid,i.title,i.state='archived' FROM item i JOIN item_body b ON b.item_id=i.id WHERE i.type='publication' ORDER BY i.uuid")?;
         let mut rows=statement.query([])?;let mut result=BTreeMap::<String,Vec<Usage>>::new();
         while let Some(row)=rows.next()? {
             if let Some(theme)=row.get::<_,Option<String>>(0)? {

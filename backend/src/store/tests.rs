@@ -104,6 +104,18 @@ fn concurrent_writers_serialize_without_losing_updates() {
 }
 
 #[test]
+fn readers_and_the_writer_overwrite_deleted_content() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
+    // SQLite reports FAST as 2.
+    let fast = |transaction: &rusqlite::Transaction<'_>| {
+        Ok(transaction.pragma_query_value(None, "secure_delete", |row| row.get::<_, i64>(0))?)
+    };
+    assert_eq!(store.read(fast).unwrap(), 2);
+    assert_eq!(store.write(fast).unwrap(), 2);
+}
+
+#[test]
 fn newer_schema_is_refused_without_mutating_it() {
     let root = tempfile::tempdir().unwrap();
     let connection = Connection::open(root.path().join(DATABASE_NAME)).unwrap();
@@ -126,93 +138,52 @@ fn newer_schema_is_refused_without_mutating_it() {
 }
 
 #[test]
-fn block_manifests_share_unchanged_content_and_preserve_historical_order() {
-    use super::body::{self, PreparedBlock, PreparedBody};
+fn a_body_is_one_row_replaced_whole_and_survives_reopening() {
+    use super::body::{self, PreparedBody};
     use serde_json::json;
-    use std::collections::BTreeMap;
 
     let root = tempfile::tempdir().unwrap();
     let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
     let content = json!({"ignoredFindings":[],"document":{"type":"doc","attrs":{"lang":"en"},"content":[
-        {"type":"paragraph","attrs":{"id":"a"},"content":[{"type":"text","text":"one"}]},
-        {"type":"paragraph","attrs":{"id":"b"},"content":[{"type":"text","text":"two"}]}
+        {"type":"paragraph","attrs":{"id":"a"},"content":[{"type":"text","text":"one"}]}
     ]}});
-    let prepared = PreparedBody::new(&content).unwrap();
-    let first = store
-        .write(move |transaction| prepared.install(transaction))
-        .unwrap();
-    let next_block =
-        json!({"type":"paragraph","attrs":{"id":"a"},"content":[{"type":"text","text":"changed"}]});
-    let expected_block = next_block.clone();
-    let changed = BTreeMap::from([("a".to_owned(), PreparedBlock::new(&next_block).unwrap())]);
-    let second = store
+    let changed = json!({"document":{"type":"doc","content":[
+        {"type":"paragraph","attrs":{"id":"a"},"content":[{"type":"text","text":"changed"}]}
+    ]}});
+    let (first, second) = (
+        PreparedBody::new(&content).unwrap(),
+        PreparedBody::new(&changed).unwrap(),
+    );
+    assert_eq!(first.sha256, body::sha256(&content).unwrap());
+    let id = store
         .write(move |transaction| {
-            body::patch(
-                transaction,
-                first,
-                r#"{"ignoredFindings":[],"document":{"type":"doc"}}"#,
-                &["b".to_owned(), "a".to_owned()],
-                &changed,
-            )
-        })
-        .unwrap();
-    store
-        .read(|transaction| {
-            assert_eq!(body::read(transaction, first)?, content);
-            let updated = body::read(transaction, second)?;
-            assert_eq!(
-                updated["document"]["content"][0],
-                content["document"]["content"][1]
-            );
-            assert_eq!(updated["document"]["content"][1], expected_block);
-            assert!(updated["document"].get("attrs").is_none());
-            assert_eq!(
-                transaction
-                    .query_row::<i64, _, _>("SELECT count(*) FROM block", [], |row| row.get(0))?,
-                3
-            );
-            assert_eq!(
-                transaction.query_row::<i64, _, _>(
-                    "SELECT max(installed_generation) FROM body",
-                    [],
-                    |row| row.get(0)
-                )?,
-                2
-            );
-            Ok(())
+            transaction.execute("INSERT INTO entity(id,uuid) VALUES (1,'body-test')", [])?;
+            transaction.execute(
+                "INSERT INTO item(id,header_json,title_sort,created_ms,modified_ms) VALUES (1,?1,'',0,0)",
+                [json!({"id":"body-test","revision":"r","meta":{"type":"page","state":"active"}}).to_string()],
+            )?;
+            first.install(transaction, 1)?;
+            assert_eq!(body::read(transaction, 1)?, content);
+            second.install(transaction, 1)?;
+            Ok(1)
         })
         .unwrap();
     drop(store);
     let store = Store::open(root.path()).unwrap();
-    assert_eq!(
-        store
-            .read(|transaction| body::read(transaction, first))
-            .unwrap(),
-        content
-    );
-}
-
-#[test]
-fn malformed_manifests_and_missing_blocks_fail_without_partial_results() {
-    use super::body;
-    assert!(body::decode(b"BIB2").is_err());
-    assert!(body::encode(&[0]).is_err());
-    let mut packed = body::encode(&[1, 2]).unwrap();
-    packed.pop();
-    assert!(body::decode(&packed).is_err());
-    let valid = body::encode(&(1..=1024).collect::<Vec<_>>()).unwrap();
-    assert_eq!(valid.len(), 8204);
-    assert_eq!(body::decode(&valid).unwrap().len(), 1024);
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
-    let id = store.write(|transaction| {
-        Ok(transaction.query_row("INSERT INTO body(content_json,block_ids,installed_generation) VALUES (?1,?2,1) RETURNING id", rusqlite::params![r#"{"document":{"type":"doc"}}"#,body::encode(&[999])?], |row| row.get(0))?)
-    }).unwrap();
-    assert!(
-        store
-            .read(|transaction| body::read(transaction, id))
-            .is_err()
-    );
+    store
+        .read(|transaction| {
+            assert_eq!(body::read(transaction, id)?, changed);
+            assert_eq!(
+                transaction.query_row::<i64, _, _>(
+                    "SELECT count(*) FROM item_body",
+                    [],
+                    |row| row.get(0)
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -232,16 +203,16 @@ fn change_feed_preserves_atomic_batches_tombstones_and_cursor_recovery() {
                 &BTreeSet::from([ChangeDomain::Items]),
                 &[
                     Change {
-                        id: "a",
-                        item_type: ItemType::Page,
-                        operation: ChangeOperation::Upsert,
-                        revision: Some("r1"),
-                    },
-                    Change {
                         id: "b",
                         item_type: ItemType::Task,
                         operation: ChangeOperation::Delete,
                         revision: None,
+                    },
+                    Change {
+                        id: "a",
+                        item_type: ItemType::Page,
+                        operation: ChangeOperation::Upsert,
+                        revision: Some("r1"),
                     },
                 ],
             )?;
@@ -251,6 +222,8 @@ fn change_feed_preserves_atomic_batches_tombstones_and_cursor_recovery() {
     let result = store.read_changes(Some(&initial.cursor)).unwrap();
     assert_eq!(result.batches.len(), 1);
     assert_eq!(result.batches[0].items.len(), 2);
+    assert_eq!(result.batches[0].items[0].id, "a");
+    assert_eq!(result.batches[0].items[1].id, "b");
     assert!(matches!(
         result.batches[0].items[1].operation,
         ChangeOperation::Delete
@@ -314,13 +287,13 @@ fn large_transaction_emits_domain_reset_instead_of_partial_ids() {
 }
 
 #[test]
-fn item_revisions_round_trip_memberships_and_share_bodies_for_metadata_edits() {
+fn a_metadata_edit_never_reads_content_and_both_revisions_keep_their_digests() {
     use super::item::{self, ExpectedRevision, PreparedItem};
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
     let value = crate::store::commands::assemble_item(&json!({
-        "meta":{"type":"page","title":"First"},"tags":["history","writing"],
+        "meta":{"type":"page","title":"First"},"pins":["01a0e2a0-0000-7000-8000-000000007001","01a0e2a0-0000-7000-8000-000000007002"],
         "content":{"document":{"type":"doc","content":[{"type":"paragraph","attrs":{"id":"first"},"content":[{"type":"text","text":"Original prose"}]}]}}
     }),None,"Europe/London").unwrap();
     let prepared = PreparedItem::new(&value).unwrap();
@@ -344,13 +317,8 @@ fn item_revisions_round_trip_memberships_and_share_bodies_for_metadata_edits() {
             transaction.flush_prepared_statement_cache();
             transaction.authorizer(Some(|context: AuthContext<'_>| match context.action {
                 AuthAction::Read {
-                    table_name: "body",
+                    table_name: "item_body",
                     column_name: "content_json",
-                    ..
-                }
-                | AuthAction::Read {
-                    table_name: "block",
-                    column_name: "document_json",
                     ..
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
@@ -368,20 +336,34 @@ fn item_revisions_round_trip_memberships_and_share_bodies_for_metadata_edits() {
         .unwrap();
     store
         .read(|transaction| {
-            assert_eq!(
-                item::read_revision(transaction, &uuid, &first_revision)?.unwrap(),
-                value
-            );
+            let header = item::read_header(transaction, &uuid)?.unwrap();
+            // The editor still holding the first revision can prove its base.
+            assert!(item::base_matches(
+                transaction,
+                header.id,
+                &first_revision,
+                &value
+            )?);
+            let mut forged = value.clone();
+            forged["content"]["document"]["content"][0]["content"][0]["text"] = json!("Forged");
+            assert!(!item::base_matches(
+                transaction,
+                header.id,
+                &first_revision,
+                &forged
+            )?);
             let current = item::read(transaction, &uuid, false)?.unwrap();
             assert!(current.get("content").is_none());
             assert_eq!(current["meta"]["title"], "Changed title only");
-            assert_eq!(current["tags"], value["tags"]);
+            assert_eq!(current["pins"], value["pins"]);
             assert_eq!(
-                transaction
-                    .query_row::<i64, _, _>("SELECT count(*) FROM body", [], |row| row.get(0))?,
-                1
+                transaction.query_row::<i64, _, _>(
+                    "SELECT count(*) FROM revision_hash",
+                    [],
+                    |row| row.get(0)
+                )?,
+                2
             );
-            let header = item::read_header(transaction, &uuid)?.unwrap();
             assert!(matches!(
                 item::check_revision(Some(&header), ExpectedRevision::Exact(&first_revision)),
                 Err(Error::RevisionConflict)
@@ -392,7 +374,7 @@ fn item_revisions_round_trip_memberships_and_share_bodies_for_metadata_edits() {
 }
 
 #[test]
-fn receipts_replay_only_identical_requests_and_pins_require_an_exact_revision() {
+fn receipts_replay_only_identical_requests() {
     use super::item::{ExpectedRevision, PreparedItem};
     use super::receipts::{self, Submission};
     use serde_json::json;
@@ -421,8 +403,6 @@ fn receipts_replay_only_identical_requests_and_pins_require_an_exact_revision() 
                 &revision,
                 &json!({"kind":"ack","version":revision}),
             )?;
-            receipts::pin(transaction, "editor", "editor-a", id, &revision, None)?;
-            assert!(receipts::pin(transaction, "editor", "editor-a", id, "missing", None).is_err());
             Ok((id, revision))
         })
         .unwrap();
@@ -451,7 +431,7 @@ fn receipts_replay_only_identical_requests_and_pins_require_an_exact_revision() 
 }
 
 #[test]
-fn unchanged_full_writes_reuse_the_current_body_without_a_new_manifest() {
+fn a_rename_keeps_the_body_and_a_content_edit_replaces_it_in_place() {
     use super::item::{self, ExpectedRevision, PreparedItem};
     use serde_json::json;
     let root = tempfile::tempdir().unwrap();
@@ -476,9 +456,9 @@ fn unchanged_full_writes_reuse_the_current_body_without_a_new_manifest() {
         store
             .read(|transaction| {
                 Ok(transaction.query_row(
-                    "SELECT (SELECT count(*) FROM body),manifest_generation FROM project_state",
+                    "SELECT count(*),max(content_sha256) FROM item_body",
                     [],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
                 )?)
             })
             .unwrap()
@@ -489,24 +469,108 @@ fn unchanged_full_writes_reuse_the_current_body_without_a_new_manifest() {
     store
         .write(move |transaction| prepared.install(transaction, ExpectedRevision::New))
         .unwrap();
-    let (bodies, generation) = state(&store);
+    let (bodies, digest) = state(&store);
     let prepared = PreparedItem::new(&renamed).unwrap();
     store
         .write(move |transaction| prepared.install(transaction, ExpectedRevision::Exact(&r1)))
         .unwrap();
-    assert_eq!(state(&store), (bodies, generation));
+    assert_eq!(state(&store), (bodies, digest.clone()));
     let prepared = PreparedItem::new(&edited).unwrap();
     store
         .write(move |transaction| prepared.install(transaction, ExpectedRevision::Exact(&r2)))
         .unwrap();
-    assert_eq!(state(&store), (bodies + 1, generation + 1));
+    let (after, changed) = state(&store);
+    assert_eq!(after, bodies);
+    assert_ne!(changed, digest);
     let id = first["id"].as_str().unwrap();
     let r1 = first["revision"].as_str().unwrap();
     store
         .read(|transaction| {
-            assert_eq!(item::read_revision(transaction, id, r1)?.unwrap(), first);
+            let header = item::read_header(transaction, id)?.unwrap();
+            assert!(item::base_matches(transaction, header.id, r1, &first)?);
             assert_eq!(item::read(transaction, id, true)?.unwrap(), edited);
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn a_commit_wakes_subscribers_with_the_newest_head_only() {
+    use super::changes::{self, ChangeDomain};
+    use std::collections::BTreeSet;
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
+    let mut head = store.subscribe_changes();
+    let before = head.borrow_and_update().clone();
+    assert_eq!(before.generation, "0");
+    let publish = |store: &Store| {
+        store
+            .write(|transaction| {
+                changes::publish(transaction, &BTreeSet::from([ChangeDomain::Items]), &[])
+            })
+            .unwrap()
+    };
+    assert_eq!(publish(&store), 1);
+    assert!(head.has_changed().unwrap());
+    assert_eq!(head.borrow_and_update().generation, "1");
+    // A burst while nobody reads arrives as one wake-up for its last commit.
+    for _ in 0..5 {
+        publish(&store);
+    }
+    assert!(head.has_changed().unwrap());
+    assert_eq!(head.borrow_and_update().generation, "6");
+    assert!(!head.has_changed().unwrap());
+    // A write that fails publishes nothing.
+    let _ = store.write(|transaction| {
+        changes::publish(transaction, &BTreeSet::from([ChangeDomain::Items]), &[])?;
+        Err::<(), _>(Error::Invalid("Rejected fixture".to_owned()))
+    });
+    assert!(!head.has_changed().unwrap());
+    // A restore starts a new epoch: windows must reset rather than continue.
+    let epoch = Uuid::now_v7().to_string();
+    store
+        .write({
+            let epoch = epoch.clone();
+            move |transaction| {
+                transaction.execute(
+                    "UPDATE project_state SET change_epoch=?1,change_floor=generation",
+                    [epoch],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert!(head.has_changed().unwrap());
+    assert_eq!(head.borrow_and_update().epoch, epoch);
+    assert_ne!(epoch, before.epoch);
+    drop(store);
+    assert!(
+        head.has_changed().is_err(),
+        "closing the project ends the feed"
+    );
+}
+
+#[test]
+fn commits_from_another_process_wake_subscribers() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::create(root.path(), Uuid::now_v7()).unwrap();
+    let mut head = store.subscribe_changes();
+    head.borrow_and_update();
+    // Let the monitor see the database once before the other writer commits.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let other = Connection::open(root.path().join(DATABASE_NAME)).unwrap();
+    other
+        .execute("UPDATE project_state SET generation=generation+7", [])
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), head.changed()).await
+        })
+        .expect("the monitor notices another connection's commit")
+        .unwrap();
+    assert_eq!(head.borrow().generation, "7");
 }

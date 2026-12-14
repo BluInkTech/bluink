@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Export one saved generation without keeping a reader on the live WAL.
 use crate::{
-    domain::project::{canonical_json, identity::ItemId},
-    store::{Error, Result, Store, item, maintenance, snapshot},
+    domain::project::{canonical_json, edge_files, identity::ItemId},
+    store::{Error, Result, Store, edges, item, maintenance, snapshot},
     versioning::checkpoints,
 };
 use rusqlite::{Connection, OpenFlags, Transaction};
@@ -20,6 +20,7 @@ pub(crate) struct Export {
     generation: i64,
     items: u64,
     records: u64,
+    edge_files: u64,
     assets: u64,
     portable_bytes: u64,
     snapshot_bytes: u64,
@@ -57,12 +58,14 @@ pub(crate) fn export(store: &Store, destination: &Path) -> Result<Export> {
             generation: info.generation,
             items: 0,
             records: 0,
+            edge_files: 0,
             assets: 0,
             portable_bytes: 0,
             snapshot_bytes: fs::metadata(&file)?.len(),
         };
         write_items(&transaction, stage.path(), &mut report)?;
         write_records(&transaction, stage.path(), &mut report)?;
+        write_edges(&transaction, stage.path(), &mut report)?;
         write_assets(&transaction, root, stage.path(), &mut report)?;
         transaction.commit()?;
         if destination.try_exists()? {
@@ -116,6 +119,18 @@ fn write_records(tx: &Transaction<'_>, stage: &Path, report: &mut Export) -> Res
             .map_err(|error| Error::Invalid(error.to_string()))?;
         report.portable_bytes += write_json(&stage.join(path), &serde_json::from_str(&value)?)?;
         report.records += 1;
+    }
+    Ok(())
+}
+/// Tag edges beside the items, one file per source bucket.
+fn write_edges(tx: &Transaction<'_>, stage: &Path, report: &mut Export) -> Result<()> {
+    for kind in edge_files::KINDS {
+        for (bucket, edges) in edges::all(tx, kind)? {
+            let mut file = new_file(&stage.join(edge_files::path(kind, &bucket)))?;
+            file.write_all(&edge_files::encode(&edges))?;
+            report.portable_bytes += file.metadata()?.len();
+            report.edge_files += 1;
+        }
     }
     Ok(())
 }

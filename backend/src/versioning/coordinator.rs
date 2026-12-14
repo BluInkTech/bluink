@@ -22,11 +22,13 @@ pub(crate) struct History {
     pub(super) database: Mutex<Option<Arc<crate::store::Store>>>,
     pub(super) schedule: Mutex<Schedule>,
     pub(super) user_directory: PathBuf,
+    pub(super) device_id: OnceLock<String>,
     pub(super) serial: Mutex<()>,
     pub(super) worker: Mutex<super::session::WorkerState>,
     pub(crate) sync_serial: Mutex<()>,
     pub(super) sync_state: Mutex<super::sync::Progress>,
     pub(super) sync_cancel: Mutex<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) access: Mutex<Option<(String, Arc<super::transport::Access>)>>,
 }
 
 static STORES: OnceLock<Mutex<Vec<Weak<History>>>> = OnceLock::new();
@@ -75,11 +77,13 @@ impl History {
             root: root.to_owned(),
             database: Mutex::default(),
             user_directory,
+            device_id: OnceLock::new(),
             serial: Mutex::new(()),
             worker: Mutex::default(),
             sync_serial: Mutex::new(()),
             sync_state: Mutex::default(),
             sync_cancel: Mutex::default(),
+            access: Mutex::default(),
             schedule: Mutex::default(),
         });
         stores.push(Arc::downgrade(&store));

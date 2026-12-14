@@ -2,13 +2,14 @@
 // Copyright (c) 2023–2026 BluInk
 
 //! Embedded project history and synchronization. Transports exchange Git
-//! objects and LFS bytes, never a live checkout.
+//! objects, without a live checkout.
 
 mod checkpoint;
 pub(crate) mod checkpoints;
 mod coordinator;
+mod devices;
 mod history;
-mod lfs;
+mod local_assets;
 pub(crate) mod model;
 mod packing;
 mod repository;
@@ -63,22 +64,18 @@ pub(crate) fn log_build_info() {
         target: "bluink::versioning",
         libgit2 = ?version.libgit2_version(),
         vendored = version.vendored(),
-        transports = "rustls+russh",
+        remotes = "bare folders and HTTPS via libgit2",
         "Embedded Git build"
     );
 }
 
 #[cfg(test)]
 mod build_tests {
-    /// libgit2 carries no network stack of its own; Bluink's HTTPS and SSH
-    /// transports serve those URL schemes instead.
     #[test]
-    fn native_module_links_vendored_git_with_bluink_transports() {
+    fn native_module_links_vendored_git_with_https() {
         let version = git2::Version::get();
         assert!(version.vendored());
-        assert!(!version.https());
+        assert!(version.https());
         assert!(!version.ssh());
-        super::transport::register().unwrap();
-        super::transport::register().unwrap();
     }
 }

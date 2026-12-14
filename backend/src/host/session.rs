@@ -33,10 +33,18 @@ impl ApplicationHandle {
             application.initialize_sync()?;
             if background_sync {
                 application.start_automatic_sync()?;
+                application.start_warming()?;
             }
             Ok::<_, error::ApplicationError>(())
         })
         .await??;
+        Ok(())
+    }
+
+    /// Create the project with the identity a registry intent recorded.
+    pub(crate) async fn initialize_as(&self, project_id: uuid::Uuid) -> anyhow::Result<()> {
+        let application = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || application.initialize_as_sync(project_id)).await??;
         Ok(())
     }
 
@@ -45,22 +53,15 @@ impl ApplicationHandle {
         Ok(serde_json::to_string(&self.inner.status()?)?)
     }
 
-    /// Run one CLI application command and render its result for stdout:
-    /// text as is, structured results as indented JSON.
+    /// Run one CLI application command; the host presents its tagged result.
     pub(crate) async fn run_command(
         &self,
-        command: &str,
         request: crate::application::commands::CommandRequest,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<serde_json::Value> {
         let application = Arc::clone(&self.inner);
-        let command = command.to_owned();
         tokio::task::spawn_blocking(move || {
-            let result = serde_json::to_value(application.execute_command(&command, request)?)
-                .map_err(error::internal_error)?;
-            Ok::<_, error::ApplicationError>(match &result["value"] {
-                serde_json::Value::String(text) if result["kind"] == "text" => text.clone(),
-                value => serde_json::to_string_pretty(value).map_err(error::internal_error)?,
-            })
+            serde_json::to_value(application.execute_command(request)?)
+                .map_err(error::internal_error)
         })
         .await?
         .map_err(Into::into)
@@ -90,5 +91,12 @@ impl ApplicationHandle {
         let project = tokio::task::spawn_blocking(move || application.stop_sync()).await?;
         project?;
         http.map_err(Into::into)
+    }
+
+    pub(crate) async fn close_server(&self) -> anyhow::Result<()> {
+        self.inner.begin_shutdown();
+        let application = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || application.exchange_on_close()).await?;
+        self.stop().await
     }
 }

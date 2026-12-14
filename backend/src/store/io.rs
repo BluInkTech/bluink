@@ -13,31 +13,34 @@ use anyhow::Context;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy)]
-pub(crate) enum LockMode {
-    Shared,
-    Exclusive,
-}
-
 /// Keep the returned descriptor alive for the entire operation. Lock files
 /// remain in place so concurrent callers always lock the same filesystem object.
-pub(crate) fn lock_file(path: &Path, mode: LockMode) -> anyhow::Result<fs::File> {
+pub(crate) fn lock_file(path: &Path) -> anyhow::Result<fs::File> {
+    let file = lock_descriptor(path)?;
+    let _wait = crate::diagnostics::waits::Wait::new(crate::diagnostics::waits::Kind::StorageLock);
+    file.lock().with_context(|| path.display().to_string())?;
+    Ok(file)
+}
+
+pub(crate) fn try_lock_file(path: &Path) -> anyhow::Result<Option<fs::File>> {
+    let file = lock_descriptor(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error).with_context(|| path.display().to_string()),
+    }
+}
+
+fn lock_descriptor(path: &Path) -> anyhow::Result<fs::File> {
     let parent = path.parent().context("Lock file has no parent directory")?;
     fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
-        .with_context(|| path.display().to_string())?;
-    let _wait = crate::diagnostics::waits::Wait::new(crate::diagnostics::waits::Kind::StorageLock);
-    match mode {
-        LockMode::Shared => file.lock_shared(),
-        LockMode::Exclusive => file.lock(),
-    }
-    .with_context(|| path.display().to_string())?;
-    Ok(file)
+        .with_context(|| path.display().to_string())
 }
 
 /// Write a canonical JSON file through a same-directory temporary file.
@@ -112,26 +115,19 @@ mod tests {
     use serde_json::json;
     use std::fs::TryLockError;
 
-    use super::{LockMode, create_json_atomic, lock_file, write_bytes_atomic, write_json_atomic};
+    use super::{create_json_atomic, lock_file, write_bytes_atomic, write_json_atomic};
 
     #[test]
-    fn shared_locks_coexist_and_exclusive_locks_release_with_the_descriptor() {
+    fn exclusive_locks_release_with_the_descriptor() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("locks/test.lock");
-        let first = lock_file(&path, LockMode::Shared).unwrap();
-        let second = lock_file(&path, LockMode::Shared).unwrap();
+        drop(lock_file(&path).unwrap());
         let probe = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
             .unwrap();
-        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
-        drop(first);
-        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
-        drop(second);
-        probe.try_lock().unwrap();
-        probe.unlock().unwrap();
-        let exclusive = lock_file(&path, LockMode::Exclusive).unwrap();
+        let exclusive = lock_file(&path).unwrap();
         assert!(matches!(
             probe.try_lock_shared(),
             Err(TryLockError::WouldBlock)

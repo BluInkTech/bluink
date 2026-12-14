@@ -29,13 +29,18 @@ fn home(directory: &Path) -> PathBuf {
     directory.join(".test-user-home")
 }
 
-/// The caller's environment without colour, with user state inside the test.
+/// The caller's environment without colour, with user state and the
+/// project registry inside the test. The short data folder keeps managed
+/// project paths within Windows path limits.
 fn prepare(command: &mut Command, home: &Path) {
+    let data = home.join("d");
     command
         .env_remove("FORCE_COLOR")
         .env("NO_COLOR", "1")
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("LOCALAPPDATA", &data)
+        .env("XDG_DATA_HOME", &data)
         .env("BLUINK_LOG_LEVEL", "error");
 }
 
@@ -175,14 +180,21 @@ impl Drop for Server {
     }
 }
 
+/// Create the project unless it exists; opening never creates one.
+fn ensure_project(project: &Path, home: &Path) {
+    if !project.join("project.sqlite3").is_file() {
+        succeed(project.parent().unwrap(), home, &["init", path(project)]);
+    }
+}
+
 fn plain_server(project: &Path, home: &Path) -> Server {
-    // The server creates a missing project, so start beside it rather than in it.
+    ensure_project(project, home);
     Server::launch(
         project.parent().unwrap(),
         home,
         &[
             "server",
-            "--no-tui",
+            "--plain",
             "--port",
             "0",
             "--project",
@@ -201,14 +213,34 @@ fn with_server<T>(project: &Path, home: &Path, operation: impl FnOnce(&str) -> T
     result
 }
 
-fn rpc(url: &str, operation: &str, body: &Value) -> Value {
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{url}/api/{operation}"))
-        .body(body.to_string())
-        .send()
+/// One HTTP/1.1 request to a plain server. Bluink answers RPCs with a fixed
+/// length and closes the connection when asked, so the body is what follows
+/// the headers.
+fn http(url: &str, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
+    let address = url.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
         .unwrap();
-    let status = response.status();
-    let value: Value = response.json().unwrap();
+    let status = std::str::from_utf8(&response[9..12])
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, response[split + 4..].to_vec())
+}
+
+fn rpc(url: &str, operation: &str, body: &Value) -> Value {
+    let (status, response) = http(url, "POST", &format!("/api/{operation}"), &body.to_string());
+    let value: Value = serde_json::from_slice(&response).unwrap();
     assert_eq!(status, 200, "{operation}: {value}");
     value
 }
@@ -268,17 +300,219 @@ fn help_version_and_argument_errors_need_no_project_or_resources() {
     );
     let identity: Value = serde_json::from_str(&succeed(root, home, &["build-info"])).unwrap();
     assert!(identity["sourceDigest"].is_string());
-    let unknown = run(root, home, &["unknown-command"]);
-    assert_eq!(unknown.code, 1);
-    assert!(
-        unknown
-            .stderr
-            .contains("Unknown command: 'unknown-command'")
-    );
-    assert!(unknown.stdout.contains("Usage:"));
+    let overview = succeed(root, home, &["--help"]);
+    assert!(overview.contains("Get started:") && !overview.contains("build-info"));
+    // Usage errors exit with clap's usage code and suggest the likely command.
+    let unknown = run(root, home, &["sever"]);
+    assert_eq!(unknown.code, 2);
+    assert_eq!(unknown.stdout, "");
+    assert!(unknown.stderr.contains("unrecognized subcommand 'sever'"));
+    assert!(unknown.stderr.contains("'server'"));
     let option = run(root, home, &["server", "--bogus"]);
-    assert_eq!(option.code, 1);
-    assert!(option.stderr.contains("Unknown option '--bogus'"));
+    assert_eq!(option.code, 2);
+    assert!(option.stderr.contains("unexpected argument '--bogus'"));
+    // Nothing above created a project.
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn first_run_creates_projects_only_where_asked() {
+    let directory = tempfile::tempdir().unwrap();
+    let (root, home) = (directory.path(), &home(directory.path()));
+    // Before the first launch there is no default, and nothing creates one.
+    for args in [&["notes"][..], &["--plain", "--port", "0"]] {
+        let missing = run(root, home, args);
+        assert_eq!(missing.code, 1);
+        assert!(
+            missing.stderr.contains("There is no default project yet"),
+            "{}",
+            missing.stderr
+        );
+    }
+    assert!(!home.join("d").join("Bluink").join("projects").exists());
+    // An explicit folder opens only an existing project.
+    let documents = root.join("documents");
+    std::fs::create_dir(&documents).unwrap();
+    std::fs::write(documents.join("todo.txt"), "milk").unwrap();
+    let refused = run(root, home, &["-P", "documents", "--plain", "--port", "0"]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("bluink init documents"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(
+        run(root, home, &["-P", "empty", "--plain", "--port", "0"]).code,
+        1
+    );
+    assert!(!root.join("empty").exists());
+    assert_eq!(std::fs::read_dir(&documents).unwrap().count(), 1);
+    // The first interactive launch creates Default; later ones reopen it.
+    for expected in ["Project: Default (new)", "Project: Default\n"] {
+        let mut server = Server::launch(root, home, &["--no-open", "--port", "0"], &[]);
+        server.ready();
+        server.stop(1);
+        assert_eq!(server.exit_code(), 0, "{}", server.output());
+        assert!(server.output().contains(expected), "{}", server.output());
+    }
+    let listed: Value = json(root, home, &["projects", "list", "--json"]);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], "Default");
+    assert_eq!(listed[0]["default"], true);
+    assert_eq!(listed[0]["status"], "ready");
+    assert_eq!(succeed(root, home, &["notes"]).trim(), "No notes yet.");
+    // init creates a project on request, even beside other files, only once,
+    // and registers it without changing the default.
+    let created = succeed(root, home, &["init", "documents"]);
+    assert!(created.contains("bluink -P documents"), "{created}");
+    assert!(!created.contains("default project"), "{created}");
+    let again = run(root, home, &["init", "documents"]);
+    assert_eq!(again.code, 1);
+    assert!(again.stderr.contains("There is already a Bluink project"));
+    // Opening Default from inside another project folder points at that folder.
+    let hinted = run(&documents, home, &["notes"]);
+    assert_eq!(hinted.code, 0, "{}", hinted.stderr);
+    assert!(hinted.stderr.contains("bluink -P ."), "{}", hinted.stderr);
+    // Names select registered projects; the default changes only on request.
+    assert_eq!(
+        succeed(root, home, &["notes", "--project-name", " documents "]).trim(),
+        "No notes yet."
+    );
+    succeed(
+        root,
+        home,
+        &["projects", "rename", "Novel", "--project-name", "documents"],
+    );
+    succeed(
+        root,
+        home,
+        &["projects", "default", "--project-name", "Novel"],
+    );
+    let listed: Value = json(root, home, &["projects", "list", "--json"]);
+    let novel = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "Novel")
+        .unwrap();
+    assert_eq!(novel["default"], true);
+    succeed(
+        root,
+        home,
+        &["projects", "rename", "Novel", "--project-name", "Default"],
+    );
+    let ambiguous = run(root, home, &["notes", "--project-name", "Novel"]);
+    assert_eq!(ambiguous.code, 1);
+    assert!(
+        ambiguous.stderr.contains("More than one project"),
+        "{}",
+        ambiguous.stderr
+    );
+    let unknown = run(root, home, &["notes", "--project-name", "Nothing"]);
+    assert!(
+        unknown.stderr.contains("No project is named"),
+        "{}",
+        unknown.stderr
+    );
+    // A damaged registry is reported, never replaced; folders still open.
+    let registry = home.join("d").join("Bluink").join("registry.json");
+    std::fs::write(&registry, "{").unwrap();
+    let damaged = run(root, home, &["notes"]);
+    assert!(damaged.stderr.contains("damaged"), "{}", damaged.stderr);
+    assert_eq!(
+        succeed(root, home, &["notes", "-P", "documents"]).trim(),
+        "No notes yet."
+    );
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), "{");
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A device keeps one copy of each project: a hand-made second copy opens
+/// with a warning but is never registered, and a moved project relinks.
+#[test]
+fn a_hand_copied_project_is_not_registered_beside_the_original() {
+    let directory = tempfile::tempdir().unwrap();
+    let (root, home) = (directory.path(), &home(directory.path()));
+    let original = root.join("novel");
+    ensure_project(&original, home);
+    let copy = root.join("novel-copy");
+    copy_folder(&original, &copy);
+    let opened = run(root, home, &["notes", "-P", "novel-copy"]);
+    assert_eq!(opened.code, 0, "{}", opened.stderr);
+    assert!(
+        opened.stderr.contains("another copy of the project"),
+        "{}",
+        opened.stderr
+    );
+    let refused = run(root, home, &["projects", "default", "-P", "novel-copy"]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("move or rename that folder"),
+        "{}",
+        refused.stderr
+    );
+    // Once the registered folder is gone, the copy takes its place.
+    std::fs::rename(&original, root.join("old-novel")).unwrap();
+    succeed(root, home, &["projects", "default", "-P", "novel-copy"]);
+    let listed = json(root, home, &["projects", "list", "--json"]);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], "novel");
+    assert_eq!(listed[0]["path"], path(&copy));
+    assert_eq!(succeed(root, home, &["notes"]).trim(), "No notes yet.");
+}
+
+/// libgit2 refuses repository files beyond Windows' 260 characters, so
+/// projects are refused up front where their history would not fit.
+#[cfg(windows)]
+#[test]
+fn windows_refuses_project_folders_too_long_for_their_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let (root, home) = (directory.path(), &home(directory.path()));
+    let deep = root.join("n".repeat(170));
+    let refused = run(root, home, &["init", path(&deep)]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("at most 160 characters"),
+        "{}",
+        refused.stderr
+    );
+    assert!(!deep.exists());
+    assert!(!home.join("d").join("Bluink").join("registry.json").exists());
+    // A data folder too deep for Default points at init instead.
+    let mut command = Command::new(EXECUTABLE);
+    prepare(&mut command, home);
+    let output = command
+        .args(["--no-open", "--port", "0"])
+        .current_dir(root)
+        .env("LOCALAPPDATA", root.join("l".repeat(100)))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the first project you create becomes your default"),
+        "{stderr}"
+    );
+    assert!(
+        !root
+            .join("l".repeat(100))
+            .join("Bluink")
+            .join("projects")
+            .exists()
+    );
 }
 
 #[test]
@@ -306,15 +540,23 @@ fn stop_requests_coalesce_and_diagnostics_flush_before_release() {
     let directory = tempfile::tempdir().unwrap();
     let (root, home) = (directory.path(), &home(directory.path()));
     let diagnostics = root.join("diagnostics.jsonl");
+    let project = root.join("project");
+    ensure_project(&project, home);
     let mut server = Server::launch(
         root,
         home,
-        &["server", "--port", "0"],
+        &[
+            "server",
+            "--port",
+            "0",
+            "--no-open",
+            "--project",
+            path(&project),
+        ],
         &[("BLUINK_DIAGNOSTICS_FILE", &diagnostics)],
     );
     let url = server.ready();
-    let response = reqwest::blocking::get(format!("{url}/api/read_storage_status")).unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(http(&url, "GET", "/api/read_storage_status", "").0, 200);
     server.stop(2);
     assert_eq!(server.exit_code(), 0, "{}", server.output());
     assert_eq!(server.output().matches("shutdown_requested").count(), 1);
@@ -327,7 +569,7 @@ fn stop_requests_coalesce_and_diagnostics_flush_before_release() {
             .any(|line| serde_json::from_str::<Value>(line).unwrap()["name"] == "application.stop"),
         "Final application cleanup must reach capture before exit"
     );
-    reopens(root, home);
+    reopens(&project, home);
 }
 
 #[cfg(unix)]
@@ -386,6 +628,7 @@ fn a_second_launch_reuses_the_running_bluink_for_the_same_project() {
             .contains("Bluink is already running for this project")
     );
     // A different project on the same port is a real conflict.
+    ensure_project(&root.join("other"), home);
     let other = run(
         root,
         home,
@@ -414,7 +657,20 @@ fn startup_failures_release_the_project_and_explain_a_taken_port() {
     let (root, home) = (directory.path(), &home(directory.path()));
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = blocker.local_addr().unwrap().port().to_string();
-    let collision = run(root, home, &["server", "--no-tui", "--port", &port]);
+    let project = root.join("project");
+    ensure_project(&project, home);
+    let collision = run(
+        root,
+        home,
+        &[
+            "server",
+            "--plain",
+            "--port",
+            &port,
+            "--project",
+            path(&project),
+        ],
+    );
     assert_eq!(collision.code, 1);
     assert!(
         collision
@@ -426,21 +682,14 @@ fn startup_failures_release_the_project_and_explain_a_taken_port() {
             .stderr
             .contains("Or choose another port with --port.")
     );
-    reopens(root, home);
+    reopens(&project, home);
     drop(blocker);
     let file = root.join("not-a-folder");
     std::fs::write(&file, "not a project directory").unwrap();
     let invalid = run(
         root,
         home,
-        &[
-            "server",
-            "--no-tui",
-            "--port",
-            "0",
-            "--project",
-            path(&file),
-        ],
+        &["server", "--plain", "--port", "0", "--project", path(&file)],
     );
     assert_eq!(invalid.code, 1);
     assert!(!format!("{}{}", invalid.stdout, invalid.stderr).contains("Server started"));
@@ -519,13 +768,7 @@ fn history_restore_and_sync_share_reviewed_local_project_operations() {
     );
     assert_eq!(history["entries"].as_array().unwrap().len(), 1);
     let checkpoint = history["entries"][0]["id"].as_str().unwrap().to_owned();
-    let restore = [
-        "restore",
-        "--project",
-        path(&project),
-        "--checkpoint",
-        &checkpoint,
-    ];
+    let restore = ["restore", &checkpoint, "--project", path(&project)];
     let extra = seed(
         &project,
         home,
@@ -545,47 +788,72 @@ fn history_restore_and_sync_share_reviewed_local_project_operations() {
         &[("Newer than the preview", "Preserved by a checkpoint.")],
     );
     let token = preview["reviewToken"].as_str().unwrap();
-    let stale = run(
-        root,
-        home,
-        &[&restore[..], &["--confirm", "--review-token", token]].concat(),
-    );
+    let stale = run(root, home, &[&restore[..], &["--confirm", token]].concat());
     assert_ne!(stale.code, 0);
     assert!(stale.stderr.to_lowercase().contains("preview changed"));
     let fresh = json(root, home, &restore);
     let token = fresh["reviewToken"].as_str().unwrap();
-    json(
-        root,
-        home,
-        &[&restore[..], &["--confirm", "--review-token", token]].concat(),
-    );
+    json(root, home, &[&restore[..], &["--confirm", token]].concat());
     let origin = root.join("writing.git");
-    let sync = ["sync", "--project", path(&project)];
-    assert!(json(root, home, &[&sync[..], &["--status"]].concat())["origin"].is_null());
+    let project = ["--project", path(&project)];
+    let status = json(root, home, &[&["sync", "status"][..], &project].concat());
+    assert!(status["origin"].is_null());
     json(
-        root,
-        home,
-        &[&sync[..], &["--origin", path(&origin), "--create"]].concat(),
-    );
-    assert_eq!(json(root, home, &sync)["state"], "synced");
-    let clone = root.join("clone");
-    let cloned = json(
         root,
         home,
         &[
-            "sync",
-            "--open-from",
-            path(&origin),
-            "--destination",
-            path(&clone),
-        ],
+            &["sync", "connect", path(&origin), "--create"][..],
+            &project,
+        ]
+        .concat(),
     );
-    assert_eq!(cloned["path"], path(&clone));
+    assert_eq!(
+        json(root, home, &[&["sync"][..], &project].concat())["state"],
+        "synced"
+    );
+    let disconnected = json(
+        root,
+        home,
+        &[&["sync", "disconnect"][..], &project].concat(),
+    );
+    assert!(disconnected["origin"].is_null());
+    // The clone is this device's second copy of the project: refused, and its
+    // new folder discarded, unless the writer replaces the first copy.
+    let clone = root.join("clone");
+    let refused = run(root, home, &["sync", "clone", path(&origin), path(&clone)]);
+    assert_eq!(refused.code, 1);
+    assert!(refused.stderr.contains("--replace"), "{}", refused.stderr);
+    assert!(!clone.exists());
+    let replaced = run(
+        root,
+        home,
+        &["sync", "clone", path(&origin), path(&clone), "--replace"],
+    );
+    assert_eq!(replaced.code, 0, "{}", replaced.stderr);
+    assert!(
+        replaced.stderr.contains("previous copy is kept in"),
+        "{}",
+        replaced.stderr
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&replaced.stdout).unwrap()["path"],
+        path(&clone)
+    );
+    assert!(!root.join("project").exists());
+    let aside = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.starts_with("project.replaced-"))
+        .unwrap();
+    assert!(root.join(aside).join("project.sqlite3").is_file());
     assert_ne!(
         json(root, home, &["history", "--project", path(&clone)])["entries"],
         json!([])
     );
-    assert!(json(root, home, &[&sync[..], &["--disconnect"]].concat())["origin"].is_null());
+    // The replacement keeps the project's default designation.
+    let listed = json(root, home, &["projects", "list", "--json"]);
+    assert_eq!(listed[0]["path"], path(&clone));
+    assert_eq!(listed[0]["default"], true);
 }
 
 #[test]
@@ -600,10 +868,9 @@ fn export_forwards_flags_resolves_packaged_pdf_resources_and_separates_errors() 
         &[
             "export",
             "html",
+            &page,
             "--project",
             path(&project),
-            "--note",
-            &page,
             "--check",
         ],
     );
@@ -619,11 +886,10 @@ fn export_forwards_flags_resolves_packaged_pdf_resources_and_separates_errors() 
         &[
             "export",
             "pdf",
+            &page,
             "--project",
             path(&project),
-            "--note",
-            &page,
-            "--out",
+            "-o",
             "./note.pdf",
         ],
     );
@@ -636,10 +902,21 @@ fn export_forwards_flags_resolves_packaged_pdf_resources_and_separates_errors() 
             .unwrap()
             .starts_with(b"%PDF-")
     );
-    let invalid = run(root, home, &["export", "html", "--unknown-option"]);
-    assert_eq!(invalid.code, 1);
+    let invalid = run(root, home, &["export", "html", &page, "--unknown-option"]);
+    assert_eq!(invalid.code, 2);
     assert_eq!(invalid.stdout, "");
-    assert!(invalid.stderr.contains("Unknown option"));
+    assert!(
+        invalid
+            .stderr
+            .contains("unexpected argument '--unknown-option'")
+    );
+    let listed = succeed(
+        root,
+        home,
+        &["notes", "chapter", "--project", path(&project)],
+    );
+    assert!(listed.starts_with("ID "), "{listed}");
+    assert!(listed.trim_end().ends_with("  Chapter"), "{listed}");
 }
 
 #[test]
@@ -675,21 +952,14 @@ fn publication_create_inspect_plan_and_generate_return_json_results() {
     let created = succeed(
         root,
         home,
-        &[
-            "publication",
-            "create",
-            "--project",
-            project,
-            "--input",
-            "./book.json",
-        ],
+        &["publication", "create", "./book.json", "--project", project],
     );
     let id = created.trim();
     assert!(regex::Regex::new(r"^[0-9a-f-]{36}$").unwrap().is_match(id));
     let inspected = json(
         root,
         home,
-        &["publication", "inspect", "--project", project, "--id", id],
+        &["publication", "inspect", id, "--project", project],
     );
     assert_eq!(inspected["meta"]["title"], "CLI book");
     let planned = json(
@@ -698,12 +968,11 @@ fn publication_create_inspect_plan_and_generate_return_json_results() {
         &[
             "publication",
             "plan",
-            "--project",
-            project,
-            "--id",
             id,
             "--format",
             "site",
+            "--project",
+            project,
         ],
     );
     assert_eq!(planned["pages"].as_array().unwrap().len(), 2);
@@ -713,14 +982,13 @@ fn publication_create_inspect_plan_and_generate_return_json_results() {
         &[
             "publication",
             "generate",
-            "--project",
-            project,
-            "--id",
             id,
             "--format",
             "site",
-            "--output",
+            "-o",
             "./site",
+            "--project",
+            project,
         ],
     );
     assert_eq!(
@@ -730,6 +998,13 @@ fn publication_create_inspect_plan_and_generate_return_json_results() {
         root.join("site").canonicalize().unwrap()
     );
     assert_ne!(std::fs::read(root.join("site/index.html")).unwrap(), b"");
+    let listed = json(
+        root,
+        home,
+        &["publication", "list", "--json", "--project", project],
+    );
+    assert_eq!(listed[0]["id"], id);
+    assert_eq!(listed[0]["title"], "CLI book");
 }
 
 #[test]
@@ -748,10 +1023,9 @@ fn portable_export_import_and_full_backup_restore_preserve_uncheckpointed_saves(
             home,
             &[
                 "export-project",
+                path(&portable),
                 "--project",
                 path(&source),
-                "--destination",
-                path(&portable),
             ],
         );
         assert!(exported["items"].as_u64().unwrap() >= 3);
@@ -759,13 +1033,7 @@ fn portable_export_import_and_full_backup_restore_preserve_uncheckpointed_saves(
         let backed_up = json(
             root,
             home,
-            &[
-                "backup",
-                "--project",
-                path(&source),
-                "--destination",
-                path(&backup),
-            ],
+            &["backup", path(&backup), "--project", path(&source)],
         );
         assert!(backed_up["snapshot"]["projectId"].is_string());
         page["id"].as_str().unwrap().to_owned()
@@ -775,45 +1043,66 @@ fn portable_export_import_and_full_backup_restore_preserve_uncheckpointed_saves(
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     entries.sort();
-    assert_eq!(entries, ["bluink.json", "items"]);
+    // The checkpointed writing travels with the project as stats records.
+    assert_eq!(entries, ["bluink.json", "items", "stats"]);
+    let title = |project: &Path| {
+        with_server(project, home, |url| {
+            rpc(url, "read_item", &json!({"id": id}))["meta"]["title"].clone()
+        })
+    };
+    // Both carry the source project's identity, so each is refused before any
+    // work until it replaces this device's copy, which is kept renamed aside.
+    let refused = run(root, home, &["import", path(&portable), path(&imported)]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("already has the project"),
+        "{}",
+        refused.stderr
+    );
+    assert!(!imported.exists());
     succeed(
         root,
         home,
-        &[
-            "import",
-            "--source",
-            path(&portable),
-            "--destination",
-            path(&imported),
-        ],
+        &["import", path(&portable), path(&imported), "--replace"],
     );
+    assert!(!source.exists());
+    assert_eq!(title(&imported), "Uncheckpointed page");
+    let refused = run(
+        root,
+        home,
+        &["restore-backup", path(&backup), path(&restored)],
+    );
+    assert_eq!(refused.code, 1);
+    assert!(!restored.exists());
     succeed(
         root,
         home,
         &[
             "restore-backup",
-            "--source",
             path(&backup),
-            "--destination",
             path(&restored),
+            "--replace",
         ],
     );
-    for project in [&imported, &restored] {
-        let title = with_server(project, home, |url| {
-            rpc(url, "read_item", &json!({"id": id}))["meta"]["title"].clone()
-        });
-        assert_eq!(title, "Uncheckpointed page");
-    }
+    assert!(!imported.exists());
+    assert_eq!(title(&restored), "Uncheckpointed page");
+    let replaced = std::fs::read_dir(root)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".replaced-")
+        })
+        .count();
+    assert_eq!(replaced, 2);
     let duplicate = run(
         root,
         home,
-        &[
-            "import",
-            "--source",
-            path(&portable),
-            "--destination",
-            path(&imported),
-        ],
+        &["import", path(&portable), path(&restored), "--replace"],
     );
     assert_ne!(duplicate.code, 0);
+    assert!(restored.join("project.sqlite3").is_file());
 }

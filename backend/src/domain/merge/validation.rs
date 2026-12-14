@@ -39,7 +39,6 @@ pub(crate) struct Report {
     pub(crate) violations: Vec<Violation>,
 }
 
-const BASE: usize = 0;
 const CANDIDATE: usize = 3;
 
 struct Capture<'a> {
@@ -130,12 +129,6 @@ pub(crate) fn validate_affected(
     let mut capture = Capture::new(snapshots);
     let mut report = capture.discover(changed)?;
     let mut required = report.affected.clone();
-    required.insert(
-        config["defaultWorkspaceId"]
-            .as_str()
-            .ok_or("Project has no default workspace")?
-            .to_owned(),
-    );
     for id in &report.affected {
         capture.read(CANDIDATE, id)?;
         if let Some(outgoing) = capture.references.get(id) {
@@ -144,9 +137,6 @@ pub(crate) fn validate_affected(
     }
     for id in required {
         capture.read(CANDIDATE, &id)?;
-    }
-    if let Some(issue) = capture.catalogue.default_workspace(config)? {
-        report.violations.push(issue);
     }
     for id in &report.affected {
         if let Some(value) = capture.read(CANDIDATE, id)? {
@@ -157,7 +147,6 @@ pub(crate) fn validate_affected(
             report
                 .violations
                 .extend(capture.catalogue.check_captured(&value, references)?);
-            check_new_pins(&mut capture, &value, &mut report.violations)?;
         }
     }
     check_removed_declarations(&mut capture, &mut report)?;
@@ -168,15 +157,15 @@ pub(crate) fn validate_affected(
     Ok(report)
 }
 
-/// Only a constraint change fans out to its users. Editing a paragraph, a tag's
-/// colour or a snippet's text must not expand to every owner of its dependencies.
+/// Only a constraint change fans out to its users. Editing a paragraph, a
+/// label's colour or a snippet's text must not expand to every owner of its dependencies.
 fn changed_constraints(id: &str, records: &[Option<Value>]) -> BTreeSet<Dependency> {
     let mut result = BTreeSet::new();
     for value in records.iter().flatten() {
         let kind = value["meta"]["type"].as_str().unwrap_or_default();
         let dependency = if let Some(kind) = NamedKind::parse(kind) {
             Dependency::named(kind, value["content"]["key"].as_str().unwrap_or_default())
-        } else if matches!(kind, "page" | "workspace") {
+        } else if matches!(kind, "page" | "smart_folder") {
             Dependency::Item(id.to_owned())
         } else {
             continue;
@@ -220,16 +209,21 @@ fn check_removed_declarations(
 ) -> Result<(), String> {
     let mut unavailable = BTreeSet::new();
     for dependency in &report.constraints {
-        let Dependency::Named { kind, key } = dependency else {
+        let Some(declaration) = dependency.declaration_type() else {
             continue;
         };
         let target = dependency.target_id();
         if capture.read(CANDIDATE, &target)?.is_some_and(|value| {
-            value["meta"]["type"] == kind.as_str() && value["meta"]["state"] == "active"
+            value["meta"]["type"] == declaration && value["meta"]["state"] == "active"
         }) {
             continue;
         }
-        if *kind == NamedKind::Property && config::is_required_builtin_property(key) {
+        if let Dependency::Named {
+            kind: NamedKind::Property,
+            key,
+        } = dependency
+            && config::is_required_builtin_property(key)
+        {
             report.violations.push(Violation {
                 owner: target,
                 dependency: dependency.clone(),
@@ -252,15 +246,19 @@ fn check_removed_declarations(
             // Membership is already in the captured forward references. Reuse
             // the canonical usage scope without projecting the document again
             // for every removed label or snippet.
-            if let Dependency::Named { kind, key } = dependency
-                && (kind.protect_archived_owners() || value["meta"]["state"] == "active")
+            let protect_archived = matches!(
+                dependency,
+                Dependency::Named { kind, .. } if kind.protect_archived_owners()
+            );
+            if let Some(declaration) = dependency.declaration_type()
+                && (protect_archived || value["meta"]["state"] == "active")
             {
                 report.violations.push(Violation {
                     owner: id.clone(),
                     dependency: dependency.clone(),
                     message: format!(
-                        "The {} {key} is still used and needs an active declaration.",
-                        kind.as_str()
+                        "The {declaration} {} is still used and needs an active declaration.",
+                        dependency.name()
                     ),
                 });
             }
@@ -270,75 +268,18 @@ fn check_removed_declarations(
 }
 
 /// Retain the data needed for constraints and owner checks, never page prose,
-/// snippet paragraphs, workspace layouts or derived analytics from every side.
+/// snippet paragraphs, dashboard widgets or derived analytics from every side.
 fn summary(value: &Value) -> Value {
     let kind = value["meta"]["type"].as_str().unwrap_or_default();
     let content = match kind {
         "property" | "publication" => value["content"].clone(),
-        "tag" | "label" | "snippet" => json!({"key":value["content"]["key"]}),
+        "label" | "snippet" => json!({"key":value["content"]["key"]}),
+        "tag" => json!({"name":value["content"]["name"]}),
         "task" => json!({"noteId":value["content"]["noteId"]}),
+        "dashboard" => json!({"folderId":value["content"]["folderId"]}),
         _ => Value::Null,
     };
-    json!({"id":value["id"],"meta":value["meta"],"pins":value["pins"],"content":content})
-}
-
-fn check_new_pins(
-    capture: &mut Capture<'_>,
-    value: &Value,
-    issues: &mut Vec<Violation>,
-) -> Result<(), String> {
-    let id = value["id"].as_str().ok_or("Item has no identity")?;
-    let base = capture.read(BASE, id)?;
-    for pin in value["pins"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if has_pin(base.as_ref(), pin) {
-            continue;
-        }
-        let target = capture.read(CANDIDATE, pin)?;
-        if target.as_ref().is_some_and(|value| {
-            value["meta"]["type"] == "workspace" && value["meta"]["state"] == "active"
-        }) {
-            continue;
-        }
-        // A valid branch may have added a pin and subsequently archived its
-        // workspace. Preserve that committed membership; only a newly combined
-        // pin/archival pair needs a decision. Snapshots cannot reveal edit order.
-        let mut inherited = false;
-        if target
-            .as_ref()
-            .is_some_and(|value| value["meta"]["type"] == "workspace")
-        {
-            for branch in 1..CANDIDATE {
-                if has_pin(capture.read(branch, id)?.as_ref(), pin)
-                    && capture.read(branch, pin)?.is_some_and(|value| {
-                        value["meta"]["type"] == "workspace" && value["meta"]["state"] == "archived"
-                    })
-                {
-                    inherited = true;
-                    break;
-                }
-            }
-        }
-        if inherited {
-            continue;
-        }
-        issues.push(Violation {
-            owner: id.to_owned(),
-            dependency: Dependency::Item(pin.to_owned()),
-            message: "New pins can only target an active workspace.".into(),
-        });
-    }
-    Ok(())
-}
-
-fn has_pin(value: Option<&Value>, pin: &str) -> bool {
-    value
-        .and_then(|value| value["pins"].as_array())
-        .is_some_and(|pins| pins.iter().any(|value| value == pin))
+    json!({"id":value["id"],"meta":value["meta"],"content":content})
 }
 
 #[cfg(test)]

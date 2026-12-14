@@ -173,6 +173,7 @@ fn empty_queries_calendar_metadata_and_storage_status_keep_their_http_shapes() {
             json!({"items":[],"count":0}),
         ),
         ("list_facets", json!({}), json!([])),
+        ("list_tags", json!({}), json!([])),
         ("read_facet_counts", json!({"kind":"tag"}), json!([])),
     ] {
         assert_eq!(fixture.call(name, body), expected);
@@ -211,7 +212,7 @@ fn empty_queries_calendar_metadata_and_storage_status_keep_their_http_shapes() {
             .unwrap()
             .len()
     );
-    assert_eq!(status["schemaVersion"], 1);
+    assert_eq!(status["schemaVersion"], 3);
     let config = crate::store::snapshots::read_project_config(fixture.root.path())
         .unwrap()
         .unwrap();
@@ -219,7 +220,6 @@ fn empty_queries_calendar_metadata_and_storage_status_keep_their_http_shapes() {
     for (name, body) in [
         ("query_note_tasks", json!({"status":"open","limit":201})),
         ("query_note_tasks", json!({"status":"open","offset":-1})),
-        ("list_facets", json!({"kind":"invalid"})),
         ("read_facet_counts", json!({"kind":"invalid"})),
     ] {
         fixture.error(name, body, StatusCode::BAD_REQUEST);

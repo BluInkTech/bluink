@@ -456,10 +456,11 @@ fn linked_resolution_commits_every_target_and_tombstone_as_one_group() {
 }
 
 #[test]
-fn workspace_widget_order_changes_without_replacing_widget_configuration() {
-    let base = workspace(10);
+fn dashboard_widget_order_changes_without_replacing_widget_configuration() {
+    let base = dashboard(10);
+    // The middle widget goes first on one side and last on the other.
     let mut left = base.clone();
-    let moved = left["content"]["widgets"].as_array_mut().unwrap().remove(2);
+    let moved = left["content"]["widgets"].as_array_mut().unwrap().remove(1);
     left["content"]["widgets"]
         .as_array_mut()
         .unwrap()
@@ -468,7 +469,7 @@ fn workspace_widget_order_changes_without_replacing_widget_configuration() {
     let moved = right["content"]["widgets"]
         .as_array_mut()
         .unwrap()
-        .remove(2);
+        .remove(1);
     right["content"]["widgets"]
         .as_array_mut()
         .unwrap()

@@ -4,6 +4,7 @@
 //! Multipart is transport policy; canonical asset integrity belongs to core.
 use super::{HttpState, blocking, error_response, failure, trace};
 use crate::application::error::{Result, invalid_request};
+use crate::domain::project::asset::{MAX_IMAGE_BYTES, optimize_image};
 use axum::{
     Extension,
     extract::{FromRequest, Multipart, Request, State},
@@ -12,7 +13,8 @@ use axum::{
 };
 use serde::Serialize;
 
-const LIMIT: usize = 10 * 1024 * 1024;
+const LIMIT: usize = MAX_IMAGE_BYTES + 64 * 1024;
+static IMAGE_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +23,7 @@ pub(crate) struct Uploaded {
     src: String,
     filename: String,
     content_type: String,
+    original_size: usize,
     size: usize,
 }
 
@@ -63,20 +66,28 @@ pub(super) async fn serve(
         Ok(parsed) => parsed,
         Err(error) => return error_response(&record, error),
     };
+    let Ok(permit) = IMAGE_WORK.acquire().await else {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Image preparation is unavailable.",
+        );
+    };
     let result = blocking(&state, record.clone(), move |application| {
+        let _permit = permit;
         let _operation = application.begin_operation()?;
-        let filename = format!("{}.{}", uuid::Uuid::new_v4(), extension);
-        let src = crate::application::item_writes::write_asset(
+        let optimized = optimize_image(&data, extension).map_err(invalid_request)?;
+        let filename = crate::application::item_writes::stage_image(
             application.project_root(),
             &id,
-            &filename,
-            &data,
+            extension,
+            &optimized,
         )?;
         Ok(Uploaded {
-            src,
+            src: format!("/assets/{id}/{filename}"),
             filename,
             content_type,
-            size: data.len(),
+            original_size: data.len(),
+            size: optimized.len(),
         })
     })
     .await;
@@ -156,15 +167,10 @@ fn extension(mime: &str, filename: &str) -> Option<&'static str> {
     match mime.to_ascii_lowercase().as_str() {
         "image/png" => Some("png"),
         "image/jpeg" => Some("jpg"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        // A raster filename must not authorize an explicitly declared SVG.
-        "image/svg+xml" => None,
+        kind if kind.starts_with("image/") => None,
         _ => match filename.rsplit('.').next()?.to_ascii_lowercase().as_str() {
             "png" => Some("png"),
             "jpg" | "jpeg" => Some("jpg"),
-            "gif" => Some("gif"),
-            "webp" => Some("webp"),
             _ => None,
         },
     }

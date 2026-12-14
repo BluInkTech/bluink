@@ -1,5 +1,5 @@
 {
-	"format": "bluink.workspace-setup",
+	"format": "bluink.setup",
 	"version": 1,
 	"name": "Getting Things Done",
 	"summary": "Capture to an inbox, next actions by context, waiting for and a weekly review.",
@@ -185,7 +185,7 @@
 				"stage": "reference"
 			},
 			"tags": [
-				"gtd/review"
+				"GTD review"
 			],
 			"document": {
 				"type": "doc",
@@ -338,505 +338,6 @@
 			}
 		}
 	],
-	"workspace": {
-		"title": "Getting things done",
-		"summary": "An inbox, next actions by context, waiting for and a weekly review.",
-		"icon": {
-			"kind": "symbol",
-			"name": "target"
-		},
-		"color": "green",
-		"cover": {
-			"kind": "gradient",
-			"name": "meadow"
-		},
-		"query": {
-			"version": 1,
-			"clauses": [
-				{
-					"polarity": "required",
-					"predicate": {
-						"kind": "field",
-						"field": "type",
-						"operator": "match",
-						"value": "page"
-					}
-				},
-				{
-					"polarity": "required",
-					"predicate": {
-						"kind": "field",
-						"field": "state",
-						"operator": "match",
-						"value": "active"
-					}
-				},
-				{
-					"polarity": "required",
-					"predicate": {
-						"kind": "has",
-						"field": "stage"
-					}
-				}
-			],
-			"sort": [
-				{
-					"field": "title",
-					"direction": "asc"
-				}
-			]
-		},
-		"widgets": [
-			{
-				"title": "How it works",
-				"home": {
-					"span": 12,
-					"height": "compact"
-				},
-				"config": {
-					"kind": "introduction",
-					"title": "",
-					"description": "Capture everything into the inbox as it comes. At the weekly review, clarify each item: move it to a project or Single actions with a context, note who you are waiting on, and file notes as someday or reference. Then work from your next actions by context."
-				}
-			},
-			{
-				"title": "Start",
-				"home": {
-					"span": 8,
-					"height": "compact"
-				},
-				"config": {
-					"kind": "create_buttons",
-					"templateIds": [
-						"capture",
-						"project",
-						"weekly-review"
-					]
-				}
-			},
-			{
-				"title": "Notes in the inbox",
-				"home": {
-					"span": 4,
-					"height": "compact"
-				},
-				"config": {
-					"kind": "count",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "stage",
-									"operator": "match",
-									"value": "inbox"
-								}
-							}
-						],
-						"sort": []
-					}
-				}
-			},
-			{
-				"title": "Inbox",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "tasks",
-					"status": "open",
-					"count": 8,
-					"noteId": "inbox"
-				}
-			},
-			{
-				"title": "Inbox notes",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "stage",
-									"operator": "match",
-									"value": "inbox"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "list"
-				}
-			},
-			{
-				"title": "Next actions by context",
-				"home": {
-					"span": 12,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "tasks",
-					"status": "open",
-					"count": 8,
-					"groupBy": "context",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "has",
-									"field": "context"
-								}
-							},
-							{
-								"polarity": "excluded",
-								"predicate": {
-									"kind": "has",
-									"field": "waiting_on"
-								}
-							},
-							{
-								"polarity": "excluded",
-								"predicate": {
-									"kind": "field",
-									"field": "start_date",
-									"operator": "gt",
-									"value": "today"
-								}
-							}
-						],
-						"sort": []
-					}
-				}
-			},
-			{
-				"title": "Waiting for",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "tasks",
-					"status": "open",
-					"count": 8,
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "has",
-									"field": "waiting_on"
-								}
-							}
-						],
-						"sort": []
-					}
-				}
-			},
-			{
-				"title": "Due today or overdue",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "tasks",
-					"status": "open",
-					"count": 8,
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "due_date",
-									"operator": "lt",
-									"value": "tomorrow"
-								}
-							}
-						],
-						"sort": []
-					}
-				}
-			},
-			{
-				"title": "Projects",
-				"home": {
-					"span": 12,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "stage",
-									"operator": "match",
-									"value": "project"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "table",
-					"table": {
-						"columns": [
-							{
-								"field": "title"
-							},
-							{
-								"field": "area"
-							},
-							{
-								"field": "open_tasks",
-								"label": "Open"
-							},
-							{
-								"field": "task_progress",
-								"label": "Done"
-							},
-							{
-								"field": "due_date",
-								"label": "Due"
-							}
-						]
-					}
-				}
-			},
-			{
-				"title": "Weekly review",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "review",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "stage",
-									"operator": "match",
-									"value": "project"
-								}
-							}
-						],
-						"sort": []
-					},
-					"field": "reviewed",
-					"days": 7
-				}
-			},
-			{
-				"title": "Stalled projects",
-				"home": {
-					"span": 6,
-					"height": "regular"
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "stage",
-									"operator": "match",
-									"value": "project"
-								}
-							},
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "open_tasks",
-									"operator": "match",
-									"value": "0"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "list"
-				}
-			},
-			{
-				"title": "Someday / maybe",
-				"home": {
-					"span": 12,
-					"height": "compact"
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [
-							{
-								"polarity": "required",
-								"predicate": {
-									"kind": "field",
-									"field": "stage",
-									"operator": "match",
-									"value": "someday"
-								}
-							}
-						],
-						"sort": []
-					},
-					"mode": "list"
-				}
-			},
-			{
-				"title": "By stage",
-				"topBar": true,
-				"home": {
-					"span": 12,
-					"height": "tall",
-					"hidden": true
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [],
-						"sort": []
-					},
-					"mode": "kanban",
-					"kanban": {
-						"groupBy": "meta.stage",
-						"columns": [
-							{
-								"id": "inbox"
-							},
-							{
-								"id": "next"
-							},
-							{
-								"id": "project"
-							},
-							{
-								"id": "waiting"
-							},
-							{
-								"id": "scheduled"
-							},
-							{
-								"id": "someday"
-							},
-							{
-								"id": "reference"
-							},
-							{
-								"id": "done",
-								"hidden": true
-							}
-						]
-					},
-					"cards": {
-						"version": 1,
-						"media": {
-							"position": "none",
-							"height": 176,
-							"fit": "cover"
-						},
-						"titleLines": 2,
-						"header": {
-							"start": {
-								"field": "modified",
-								"show": "text"
-							}
-						},
-						"body": [
-							{
-								"start": {
-									"field": "summary",
-									"show": "text",
-									"lines": 2
-								}
-							}
-						],
-						"footer": {
-							"start": {
-								"field": "meta.area",
-								"show": "chips",
-								"maxItems": 1
-							}
-						}
-					}
-				}
-			},
-			{
-				"title": "Table",
-				"topBar": true,
-				"home": {
-					"span": 12,
-					"height": "tall",
-					"hidden": true
-				},
-				"config": {
-					"kind": "layout",
-					"query": {
-						"version": 1,
-						"clauses": [],
-						"sort": []
-					},
-					"mode": "table",
-					"table": {
-						"columns": [
-							{
-								"field": "title"
-							},
-							{
-								"field": "stage"
-							},
-							{
-								"field": "context"
-							},
-							{
-								"field": "area"
-							},
-							{
-								"field": "due_date"
-							}
-						]
-					}
-				}
-			}
-		],
-		"templates": {
-			"offered": [
-				"capture",
-				"project",
-				"weekly-review"
-			],
-			"default": "capture"
-		},
-		"calendar": {
-			"dateField": "meta.due_date"
-		}
-	},
 	"pages": [
 		{
 			"key": "inbox",
@@ -877,5 +378,551 @@
 				]
 			}
 		}
-	]
+	],
+	"folder": {
+		"title": "Getting Things Done",
+		"summary": "Everything captured, clarified and in its stage.",
+		"icon": {
+			"kind": "symbol",
+			"name": "target"
+		},
+		"color": "green",
+		"cover": {
+			"kind": "gradient",
+			"name": "meadow"
+		},
+		"query": {
+			"version": 1,
+			"clauses": [
+				{
+					"polarity": "required",
+					"predicate": {
+						"kind": "has",
+						"field": "stage"
+					}
+				}
+			],
+			"sort": [
+				{
+					"field": "title",
+					"direction": "asc"
+				}
+			]
+		},
+		"template": "capture"
+	},
+	"dashboard": {
+		"description": "An inbox, next actions by context, waiting for and a weekly review.",
+		"widgets": [
+			{
+				"title": "How it works",
+				"config": {
+					"kind": "introduction",
+					"description": "Capture everything into the inbox as it comes. At the weekly review, clarify each item: move it to a project or Single actions with a context, note who you are waiting on, and file notes as someday or reference. Then work from your next actions by context."
+				}
+			},
+			{
+				"title": "Start",
+				"config": {
+					"kind": "create_buttons",
+					"templateIds": [
+						"capture",
+						"project",
+						"weekly-review"
+					]
+				}
+			},
+			{
+				"title": "Notes in the inbox",
+				"config": {
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Count",
+							"kind": "count",
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "stage",
+											"operator": "match",
+											"value": "inbox"
+										}
+									}
+								],
+								"sort": []
+							}
+						}
+					]
+				}
+			},
+			{
+				"title": "Inbox",
+				"config": {
+					"kind": "tasks",
+					"noteId": "inbox",
+					"count": 8,
+					"tabs": [
+						{
+							"title": "Open",
+							"status": "open",
+							"kind": "list"
+						}
+					]
+				}
+			},
+			{
+				"title": "Inbox notes",
+				"config": {
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Inbox notes",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									}
+								]
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "stage",
+											"operator": "match",
+											"value": "inbox"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
+							}
+						}
+					]
+				}
+			},
+			{
+				"title": "Next actions by context",
+				"allNotes": true,
+				"config": {
+					"kind": "tasks",
+					"count": 8,
+					"tabs": [
+						{
+							"title": "Board",
+							"status": "open",
+							"kind": "board",
+							"groupBy": "context",
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "has",
+											"field": "context"
+										}
+									},
+									{
+										"polarity": "excluded",
+										"predicate": {
+											"kind": "has",
+											"field": "waiting_on"
+										}
+									},
+									{
+										"polarity": "excluded",
+										"predicate": {
+											"kind": "field",
+											"field": "start_date",
+											"operator": "gt",
+											"value": "today"
+										}
+									}
+								],
+								"sort": []
+							}
+						}
+					]
+				}
+			},
+			{
+				"title": "Waiting for",
+				"allNotes": true,
+				"config": {
+					"kind": "tasks",
+					"count": 8,
+					"tabs": [
+						{
+							"title": "Open",
+							"status": "open",
+							"kind": "list",
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "has",
+											"field": "waiting_on"
+										}
+									}
+								],
+								"sort": []
+							}
+						}
+					]
+				}
+			},
+			{
+				"title": "Due today or overdue",
+				"allNotes": true,
+				"config": {
+					"kind": "tasks",
+					"count": 8,
+					"tabs": [
+						{
+							"title": "Open",
+							"status": "open",
+							"kind": "list",
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "due_date",
+											"operator": "lt",
+											"value": "tomorrow"
+										}
+									}
+								],
+								"sort": []
+							}
+						}
+					]
+				}
+			},
+			{
+				"title": "Projects",
+				"config": {
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Active",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									},
+									{
+										"field": "area"
+									},
+									{
+										"field": "open_tasks",
+										"label": "Open"
+									},
+									{
+										"field": "task_progress",
+										"label": "Done"
+									},
+									{
+										"field": "due_date",
+										"label": "Due"
+									}
+								]
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "stage",
+											"operator": "match",
+											"value": "project"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
+							}
+						},
+						{
+							"title": "Stalled",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									}
+								]
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "stage",
+											"operator": "match",
+											"value": "project"
+										}
+									},
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "open_tasks",
+											"operator": "match",
+											"value": "0"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
+							}
+						}
+					]
+				}
+			},
+			{
+				"title": "Weekly review",
+				"config": {
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Due a review",
+							"kind": "list",
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "stage",
+											"operator": "match",
+											"value": "project"
+										}
+									},
+									{
+										"polarity": "excluded",
+										"predicate": {
+											"kind": "field",
+											"field": "reviewed",
+											"operator": "gte",
+											"value": "last_7d"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "reviewed",
+										"direction": "asc"
+									}
+								]
+							},
+							"reviewField": "reviewed"
+						}
+					]
+				}
+			},
+			{
+				"title": "Someday / maybe",
+				"config": {
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "Someday / maybe",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									}
+								]
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "field",
+											"field": "stage",
+											"operator": "match",
+											"value": "someday"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
+							}
+						}
+					]
+				}
+			},
+			{
+				"title": "By stage",
+				"config": {
+					"kind": "view",
+					"tabs": [
+						{
+							"title": "By stage",
+							"kind": "board",
+							"board": {
+								"groupBy": "meta.stage",
+								"columns": [
+									{
+										"id": "inbox"
+									},
+									{
+										"id": "next"
+									},
+									{
+										"id": "project"
+									},
+									{
+										"id": "waiting"
+									},
+									{
+										"id": "scheduled"
+									},
+									{
+										"id": "someday"
+									},
+									{
+										"id": "reference"
+									},
+									{
+										"id": "done",
+										"hidden": true
+									}
+								]
+							},
+							"cards": {
+								"version": 1,
+								"media": {
+									"position": "none",
+									"height": 176,
+									"fit": "cover"
+								},
+								"titleLines": 2,
+								"header": {
+									"start": {
+										"field": "modified",
+										"show": "text"
+									}
+								},
+								"body": [
+									{
+										"start": {
+											"field": "summary",
+											"show": "text",
+											"lines": 2
+										}
+									}
+								],
+								"footer": {
+									"start": {
+										"field": "meta.area",
+										"show": "chips",
+										"maxItems": 1
+									}
+								}
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "has",
+											"field": "stage"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
+							}
+						},
+						{
+							"title": "Table",
+							"kind": "table",
+							"table": {
+								"columns": [
+									{
+										"field": "title"
+									},
+									{
+										"field": "stage"
+									},
+									{
+										"field": "context"
+									},
+									{
+										"field": "area"
+									},
+									{
+										"field": "due_date"
+									}
+								]
+							},
+							"query": {
+								"version": 1,
+								"clauses": [
+									{
+										"polarity": "required",
+										"predicate": {
+											"kind": "has",
+											"field": "stage"
+										}
+									}
+								],
+								"sort": [
+									{
+										"field": "title",
+										"direction": "asc"
+									}
+								]
+							}
+						}
+					]
+				}
+			}
+		]
+	}
 }

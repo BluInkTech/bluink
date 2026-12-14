@@ -238,7 +238,7 @@ mod tests {
                 PdfProfile::Default
             )
             .unwrap_err()
-            .contains("outside")
+            .contains("leaves out")
         );
         let pdf_plan = plan_page(
             &root,
@@ -263,7 +263,7 @@ mod tests {
                 PdfProfile::Default
             )
             .unwrap_err()
-            .contains("outside")
+            .contains("leaves out")
         );
         temporary.close().unwrap();
     }

@@ -75,10 +75,18 @@ fn assemble(
     let kind = meta
         .get("type")
         .and_then(Value::as_str)
-        .ok_or("Item has no type.")?;
+        .ok_or("Item has no type.")?
+        .to_owned();
+    let kind = kind.as_str();
     let content = content
         .or_else(|| existing.and_then(|item| item.get("content")).cloned())
         .ok_or("Item content is missing.")?;
+    // A tag's title is its name, so title search and sorting find it.
+    if kind == "tag"
+        && let Some(name) = content.get("name").and_then(Value::as_str)
+    {
+        meta.insert("title".to_owned(), json!(name));
+    }
     let content = if matches!(kind, "page" | "template") {
         prepare_page_content(content, values.ids)?
     } else {
@@ -91,7 +99,7 @@ fn assemble(
         hash_text(&text)
     };
     let timestamp = values.timestamp;
-    let mut next = json!({
+    let next = json!({
         "format": "bluink.item",
         "formatVersion": crate::domain::project::item::ITEM_FORMAT_VERSION,
         "id": id,
@@ -109,47 +117,13 @@ fn assemble(
     if input.get("references").is_some() {
         return Err("Page relationships must be authored in the document.".to_owned());
     }
-    for field in ["tags", "pins"] {
-        if let Some(values) = normalized_strings(
-            input
-                .get(field)
-                .or_else(|| existing.and_then(|item| item.get(field))),
-        )? {
-            next[field] = Value::Array(values);
-        }
+    if input.contains_key("tags") {
+        return Err(super::item::TAGS_ARE_EDGES.to_owned());
     }
     if input.contains_key("tasks") {
         return Err("Tasks are independent items; use task mutations.".to_owned());
     }
     Ok(next)
-}
-
-fn normalized_strings(value: Option<&Value>) -> Result<Option<Vec<Value>>, String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let values = value
-        .as_array()
-        .ok_or("Item relation values must be arrays.")?;
-    if values.is_empty() {
-        return Ok(None);
-    }
-    let mut strings: Vec<&str> = values
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or("Item relation values must be strings.")
-        })
-        .collect::<Result<_, _>>()?;
-    strings.sort_unstable();
-    strings.dedup();
-    Ok(Some(
-        strings
-            .into_iter()
-            .map(|value| Value::String(value.to_owned()))
-            .collect(),
-    ))
 }
 
 #[expect(
@@ -214,8 +188,7 @@ mod tests {
     fn assembles_a_page_and_inherits_optional_relations() {
         let existing = json!({
             "createdAt":"2026-09-01T00:00:00.000Z",
-            "meta":{"type":"page","title":"First","state":"active"},
-            "tags":["z","a"]
+            "meta":{"type":"page","title":"First","state":"active"}
         });
         let next = assemble_item(&json!({
             "id":"01a0e2a0-0000-7000-8000-000000000001",
@@ -224,7 +197,6 @@ mod tests {
         }), Some(&existing), "Europe/London").unwrap();
         assert_eq!(next["meta"]["title"], "Second");
         assert_eq!(next["meta"]["type"], "page");
-        assert_eq!(next["tags"], json!(["a", "z"]));
         assert!(next.get("tasks").is_none());
         assert_eq!(next["analytics"]["current"]["wordCount"], 2);
         assert!(next["content"]["document"]["content"][0]["attrs"]["id"].is_string());

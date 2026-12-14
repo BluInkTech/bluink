@@ -37,14 +37,26 @@ pub(crate) struct DiagnosticEvent {
     pub(crate) spans: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) duration_ms: Option<f64>,
+    /// What a warning or error said, as its author wrote it: the message when
+    /// it is not a reviewed one, then the error. For the console alone; it is
+    /// never serialized, so the capture file holds only the redacted event.
+    #[serde(skip)]
+    pub(crate) detail: Option<String>,
 }
 
 #[derive(Default)]
-struct SafeFields(BTreeMap<String, Value>);
+struct SafeFields(BTreeMap<String, Value>, Option<String>);
 
 impl SafeFields {
     fn insert(&mut self, field: &Field, value: Value) {
         let name = field.name();
+        if name == "error" {
+            self.1 = Some(
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+            );
+        }
         self.0.insert(
             name.to_owned(),
             if name != "message" && is_private_field(name) {
@@ -194,12 +206,23 @@ where
         }
         let mut own = SafeFields::default();
         event.record(&mut own);
-        let message = own.0.remove("message").and_then(|value| {
-            value
-                .as_str()
-                .filter(|value| safe_message(value))
-                .map(str::to_owned)
-        });
+        let written = own
+            .0
+            .remove("message")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        let message = written.clone().filter(|value| safe_message(value));
+        let detail = (*event.metadata().level() <= tracing::Level::WARN)
+            .then(|| {
+                let said = written.filter(|_| message.is_none());
+                [said, own.1.take()]
+                    .into_iter()
+                    .flatten()
+                    .map(|part| printable(&part))
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(": ")
+            })
+            .filter(|detail| !detail.is_empty());
         fields.extend(own.0);
         fields.remove("message");
         let name = fields
@@ -219,6 +242,7 @@ where
             fields,
             spans,
             duration_ms,
+            detail,
         });
     }
 
@@ -255,10 +279,29 @@ where
                         }),
                     spans: Vec::new(),
                     duration_ms,
+                    detail: None,
                 });
             }
         }
     }
+}
+
+/// One line a terminal can show: no control or direction-override characters.
+fn printable(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control()
+                || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn now_ms() -> u128 {
@@ -301,8 +344,8 @@ fn safe_identifier(value: &str) -> String {
     }
 }
 
-// Only reviewed fixed messages are allowed through either producer. In
-// particular, formatted errors, paths and user prose never become log messages.
+// Only reviewed fixed messages become an event's message. Formatted errors,
+// paths and user prose reach the console alone, as a warning's or error's detail.
 fn safe_message(message: &str) -> bool {
     matches!(
         message,

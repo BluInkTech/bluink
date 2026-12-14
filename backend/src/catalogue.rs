@@ -5,7 +5,7 @@ use crate::application::error::{Result, internal_error, internal_message};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::domain::project::types::{FacetKind, FieldSource, MetadataFieldValueType};
+use crate::domain::project::types::{FieldSource, MetadataFieldValueType};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -35,9 +35,28 @@ pub(crate) struct MetadataField {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FacetEntry {
     pub(crate) key: String,
-    pub(crate) kind: FacetKind,
     pub(crate) usage_count: usize,
     pub(crate) inferred: bool,
+}
+
+/// A tag, by its stable ID. An inferred tag is used by notes but has no active
+/// record, so it has no name.
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TagEntry {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) usage_count: usize,
+    pub(crate) inferred: bool,
+}
+
+/// A tag record's identity and name.
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct Tag {
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 pub(crate) fn metadata_field(declaration: &Value) -> Result<MetadataField> {

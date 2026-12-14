@@ -52,7 +52,7 @@ impl PublicationFormat {
             .find(|format| format.name() == value)
             .ok_or_else(|| {
                 format!(
-                    "Unsupported Publication format: {value}. Use pdf, docx, epub, html, or site."
+                    "Unsupported publication format: {value}. Use pdf, docx, epub, html, or site."
                 )
             })
     }
@@ -72,6 +72,8 @@ pub(crate) struct PublicationPlan {
     pub(crate) root_page_id: String,
     pub(crate) structure: Vec<PlannedStructureNode>,
     pub(crate) pages: Vec<PlannedPage>,
+    /// The tags on planned pages, with the names and addresses output uses.
+    pub(crate) tags: Vec<PlannedTag>,
     pub(crate) collections: Vec<PlannedCollection>,
     pub(crate) listings: Vec<PlannedListing>,
     pub(crate) assets: Vec<PlannedAsset>,
@@ -187,6 +189,61 @@ pub(crate) struct PlannedCollection {
     pub(crate) archives: bool,
 }
 
+/// A tag on a planned page. Pages name tags by ID; output shows the name and
+/// addresses a tag archive by its slug, unique within the plan.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlannedTag {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) slug: String,
+}
+
+impl PublicationPlan {
+    pub(crate) fn tag(&self, id: &str) -> Option<&PlannedTag> {
+        self.tags.iter().find(|tag| tag.id == id)
+    }
+}
+
+/// Names and unique slugs for the tags on `pages`. `name` reads a tag's
+/// recorded name; a tag with no record is shown by its ID. Tags whose names
+/// slug alike each get a short ID suffix, so their routes stay apart.
+pub(crate) fn planned_tags(
+    pages: &[PlannedPage],
+    mut name: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<Vec<PlannedTag>, String> {
+    let ids: std::collections::BTreeSet<&str> = pages
+        .iter()
+        .flat_map(|page| page.tags.iter().map(String::as_str))
+        .collect();
+    let mut tags = Vec::with_capacity(ids.len());
+    for id in ids {
+        let name = name(id)?.unwrap_or_else(|| id.to_owned());
+        let slug = crate::domain::project::tags::slug(&name);
+        tags.push(PlannedTag {
+            id: id.to_owned(),
+            name,
+            slug,
+        });
+    }
+    let mut uses = std::collections::HashMap::<String, usize>::new();
+    for tag in &tags {
+        *uses.entry(tag.slug.clone()).or_default() += 1;
+    }
+    for tag in &mut tags {
+        if tag.slug.is_empty() || uses[&tag.slug] > 1 {
+            let suffix = &tag.id[tag.id.len().saturating_sub(8)..];
+            tag.slug = if tag.slug.is_empty() {
+                suffix.to_owned()
+            } else {
+                format!("{}-{suffix}", tag.slug)
+            };
+        }
+    }
+    Ok(tags)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -198,6 +255,7 @@ pub(crate) struct PlannedPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub(crate) published_on: Option<String>,
+    /// Tag IDs; the plan's `tags` name them.
     pub(crate) tags: Vec<String>,
     pub(crate) depth: usize,
     pub(crate) excluded_block_ids: Vec<String>,
@@ -291,4 +349,56 @@ pub(crate) fn planned_page(
         excluded_block_ids: excluded_block_ids(document, &content.selection_rules)?,
         parent_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PlannedPage, planned_tags};
+
+    fn page(tags: &[&str]) -> PlannedPage {
+        PlannedPage {
+            id: "01a0e2a0-0000-7000-8000-000000000001".into(),
+            revision: "revision".into(),
+            title: "Page".into(),
+            route: "index.html".into(),
+            published_on: None,
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            depth: 0,
+            excluded_block_ids: Vec::new(),
+            parent_id: None,
+        }
+    }
+
+    #[test]
+    fn tags_slug_their_names_and_keep_alike_slugs_apart() {
+        let [first, second, third, fourth] =
+            [1, 2, 3, 4].map(|number| format!("01a0e2a0-0000-7000-8000-0000000071{number:02}"));
+        let names = |id: &str| {
+            Ok(match &id[id.len() - 1..] {
+                "1" => Some("Deep Sky".to_owned()),
+                "2" => Some("deep-sky!".to_owned()),
+                "3" => Some("Stars".to_owned()),
+                _ => None,
+            })
+        };
+        let tags = planned_tags(
+            &[page(&[&first, &third]), page(&[&second, &fourth, &first])],
+            names,
+        )
+        .unwrap();
+        let slugs: Vec<_> = tags
+            .iter()
+            .map(|tag| (tag.name.as_str(), tag.slug.as_str()))
+            .collect();
+        assert_eq!(
+            slugs,
+            [
+                ("Deep Sky", "deep-sky-00007101"),
+                ("deep-sky!", "deep-sky-00007102"),
+                ("Stars", "stars"),
+                // A tag with no record shows its ID.
+                (fourth.as_str(), fourth.as_str()),
+            ]
+        );
+    }
 }

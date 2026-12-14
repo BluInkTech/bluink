@@ -94,8 +94,23 @@ impl Merger<'_> {
     }
 }
 
-/// Tags, pins, labels and ignored findings are string sets. Use their
+/// Tags, labels and ignored findings are string sets. Use their
 /// natural ordering, matching canonical validation (JSON escaping is not order).
+/// A three-way set merge. A member is in the result when both sides have it,
+/// or when one side added it and the other did not remove it: each member
+/// takes the side that changed it from the base, so it never conflicts.
+pub(crate) fn members_merge<T: Ord + Clone>(
+    base: &BTreeSet<T>,
+    left: &BTreeSet<T>,
+    right: &BTreeSet<T>,
+) -> BTreeSet<T> {
+    left.iter()
+        .chain(right)
+        .filter(|value| !base.contains(*value) || (left.contains(*value) && right.contains(*value)))
+        .cloned()
+        .collect()
+}
+
 pub(super) fn set(
     base: Option<&Value>,
     left: Option<&Value>,
@@ -115,16 +130,7 @@ pub(super) fn set(
         }
         Ok(result)
     };
-    let base = members(base)?;
-    let left_members = members(left)?;
-    let right_members = members(right)?;
-    let mut result = BTreeSet::new();
-    for value in left_members.iter().chain(&right_members) {
-        if !base.contains(value) || (left_members.contains(value) && right_members.contains(value))
-        {
-            result.insert(value.clone());
-        }
-    }
+    let result = members_merge(&members(base)?, &members(left)?, &members(right)?);
     if result.is_empty() && (left.is_none() || right.is_none()) {
         return Ok(None);
     }

@@ -28,7 +28,7 @@ pub(crate) enum Source {
     Commit {
         id: String,
         committer_time: i64,
-        device: String,
+        device: Option<String>,
     },
     Draft {
         submission_id: String,

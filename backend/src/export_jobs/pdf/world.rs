@@ -13,7 +13,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use chrono::{Datelike, Timelike};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use typst::{
     Feature, Library, LibraryExt, World, WorldExt,
     diag::{FileError, FileResult, Severity, SourceDiagnostic, Warned},
@@ -23,7 +23,7 @@ use typst::{
     utils::LazyHash,
 };
 use typst_layout::PagedDocument;
-use typst_pdf::{PdfOptions, PdfStandard, PdfStandards, Timestamp};
+use typst_pdf::{PdfOptions, PdfStandard, PdfStandards, Timestamp as PdfTimestamp};
 
 use crate::domain::publication::PdfProfile;
 
@@ -44,7 +44,7 @@ struct Bundle {
     fonts: Vec<FontSlot>,
     sources: Mutex<HashMap<FileId, Source>>,
     files: Mutex<HashMap<FileId, Bytes>>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 }
 
 /// Typesets `main`, a path inside `root`, and returns the PDF. An error holds
@@ -113,14 +113,14 @@ pub(crate) fn query(
 
 /// The PDF's creation time. Reproducible export proofs set the conventional
 /// `SOURCE_DATE_EPOCH`, as the Typst CLI read it; the child inherits it.
-fn generated_at() -> Result<chrono::DateTime<chrono::Utc>, String> {
+fn generated_at() -> Result<jiff::Timestamp, String> {
     match std::env::var("SOURCE_DATE_EPOCH") {
         Ok(value) => value
             .parse()
             .ok()
-            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+            .and_then(|seconds| Timestamp::from_second(seconds).ok())
             .ok_or_else(|| "Invalid SOURCE_DATE_EPOCH".to_owned()),
-        Err(std::env::VarError::NotPresent) => Ok(chrono::Utc::now()),
+        Err(std::env::VarError::NotPresent) => Ok(jiff::Timestamp::now()),
         Err(_) => Err("Invalid SOURCE_DATE_EPOCH".to_owned()),
     }
 }
@@ -223,17 +223,17 @@ impl Bundle {
         Ok(bytes)
     }
 
-    fn timestamp(&self) -> Option<Timestamp> {
-        let now = self.now;
+    fn timestamp(&self) -> Option<PdfTimestamp> {
+        let now = self.now.to_zoned_datetime(TimeZone::UTC);
         Datetime::from_ymd_hms(
-            now.year(),
+            i32::from(now.year()),
             u8::try_from(now.month()).ok()?,
             u8::try_from(now.day()).ok()?,
             u8::try_from(now.hour()).ok()?,
             u8::try_from(now.minute()).ok()?,
             u8::try_from(now.second()).ok()?,
         )
-        .map(Timestamp::new_utc)
+        .map(PdfTimestamp::new_utc)
     }
 
     /// Errors in Typst's short format, which `source_for_diagnostic` reads.
@@ -309,19 +309,24 @@ impl World for Bundle {
 
     fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
         let date = match offset {
-            None => self.now.with_timezone(&chrono::Local).date_naive(),
+            None => self.now.to_zoned_datetime(TimeZone::system()).date(),
             Some(offset) => {
-                let [weeks, days, hours, minutes, seconds] = offset.decompose();
-                let offset = chrono::Duration::try_weeks(weeks)?
-                    + chrono::Duration::try_days(days)?
-                    + chrono::Duration::try_hours(hours)?
-                    + chrono::Duration::try_minutes(minutes)?
-                    + chrono::Duration::try_seconds(seconds)?;
-                (self.now + offset).date_naive()
+                let seconds = offset
+                    .decompose()
+                    .into_iter()
+                    .zip([604_800, 86_400, 3_600, 60, 1])
+                    .try_fold(0i64, |sum, (count, unit)| {
+                        sum.checked_add(count.checked_mul(unit)?)
+                    })?;
+                crate::time::utc_date(
+                    self.now
+                        .checked_add(SignedDuration::from_secs(seconds))
+                        .ok()?,
+                )
             }
         };
         Datetime::from_ymd(
-            date.year(),
+            i32::from(date.year()),
             u8::try_from(date.month()).ok()?,
             u8::try_from(date.day()).ok()?,
         )

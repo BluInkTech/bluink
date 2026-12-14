@@ -14,7 +14,7 @@ pub(crate) mod theme;
 pub(crate) mod theme_format;
 pub(crate) mod typst;
 
-use crate::domain::project::{identity::is_item_id, item::is_tag_key, properties::is_snake_case};
+use crate::domain::project::{identity::is_item_id, properties::is_snake_case};
 use crate::domain::publication::theme::validate_theme_override;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +38,21 @@ pub(crate) struct PublicationContent {
     #[cfg_attr(test, ts(as = "BTreeMap<String, theme::ThemeOptionValue>"))]
     pub(crate) theme_options: BTreeMap<String, Value>,
     pub(crate) targets: PublicationTargets,
+    /// The name the generated file is saved under, without its extension.
+    /// Absent, it follows the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub(crate) file_name: Option<String>,
+}
+
+/// A file name is letters, numbers, `.`, `_` and `-`, as the browser makes it.
+fn is_file_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 200
+        && !value.starts_with('.')
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -84,6 +99,12 @@ pub(crate) enum OutlineNode {
     Collection {
         id: String,
         title: String,
+        /// The smart folder whose current rules choose the pages, as a
+        /// dashboard section draws on its folder; `query` narrows within it.
+        /// The reference is soft: a folder archived later stops planning.
+        #[serde(rename = "folderId", default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        folder_id: Option<String>,
         query: crate::domain::project::query::QueryDocument,
         #[serde(rename = "showPagesInNavigation", default = "default_true")]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
@@ -252,12 +273,20 @@ pub(crate) enum SiteLayout {
 
 pub(crate) fn validate_publication(content: &Value) -> Result<PublicationContent, String> {
     let publication: PublicationContent = serde_json::from_value(content.clone())
-        .map_err(|error| format!("Invalid Publication content: {error}"))?;
+        .map_err(|error| format!("Invalid publication content: {error}"))?;
     if !is_item_id(&publication.root_page_id) {
         return Err("Publication rootPageId must be a page UUID.".to_owned());
     }
     if !theme::is_theme_id(&publication.theme_id) {
         return Err("Publication themeId must be a lowercase hyphenated ID.".to_owned());
+    }
+    if let Some(name) = &publication.file_name
+        && !is_file_name(name)
+    {
+        return Err(
+            "Publication fileName must be up to 200 letters, numbers, dots, underscores or hyphens, not starting with a dot."
+                .to_owned(),
+        );
     }
     if let Some(settings) = &publication.theme_overrides {
         validate_theme_override(
@@ -275,8 +304,9 @@ pub(crate) fn validate_publication(content: &Value) -> Result<PublicationContent
             return Err("Publication selection rules need unique UUIDs.".to_owned());
         }
         match (&rule.target, &rule.matcher.kind) {
+            // A page tag rule names the tag by its ID.
             (SelectionTarget::Page, SelectionMatcherKind::PageTag)
-                if is_tag_key(&rule.matcher.value) => {}
+                if is_item_id(&rule.matcher.value) => {}
             (
                 SelectionTarget::Block | SelectionTarget::Section,
                 SelectionMatcherKind::BlockLabel,
@@ -348,6 +378,7 @@ fn validate_outline_node<'a>(
         OutlineNode::Collection {
             id,
             title,
+            folder_id,
             query,
             listing_slug,
             page_size,
@@ -356,6 +387,12 @@ fn validate_outline_node<'a>(
             register_node(id, nodes)?;
             if title.trim().is_empty() || title.len() > 160 || query.version != 1 {
                 return Err("Publication collections need a title and query.".to_owned());
+            }
+            if folder_id
+                .as_deref()
+                .is_some_and(|folder| !is_item_id(folder))
+            {
+                return Err("Publication collection folderId must be a folder UUID.".to_owned());
             }
             if let Some(slug) = listing_slug {
                 validate_slug(slug)?;
@@ -378,7 +415,7 @@ fn register_page<'a>(page_id: &'a str, pages: &mut HashSet<&'a str>) -> Result<(
     }
     if !pages.insert(page_id) {
         return Err(format!(
-            "Page {page_id} appears more than once in the Publication."
+            "Page {page_id} appears more than once in the publication."
         ));
     }
     Ok(())
@@ -464,6 +501,21 @@ mod tests {
                 "html":{"outsideLinks":"error"},"docx":{"outsideLinks":"error"},"epub":{"outsideLinks":"error"},
                 "site":{"layout":"documentation","outsideLinks":"text-only"}}
         })
+    }
+
+    #[test]
+    fn keeps_a_plain_file_name_and_refuses_a_path() {
+        let mut content = valid();
+        content["fileName"] = json!("Field-guide_2026.v2");
+        let parsed = validate_publication(&content).unwrap();
+        assert_eq!(parsed.file_name.as_deref(), Some("Field-guide_2026.v2"));
+        for name in ["", "../secret", "a/b", ".hidden", "two words"] {
+            content["fileName"] = json!(name);
+            assert!(
+                validate_publication(&content).is_err(),
+                "{name:?} was accepted"
+            );
+        }
     }
 
     #[test]

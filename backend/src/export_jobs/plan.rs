@@ -15,7 +15,7 @@ use crate::export_jobs::{
     },
     theme::{assert_theme_fresh, capture_theme},
 };
-use crate::store::snapshots::read_project_item;
+use crate::store::snapshots::{read_project_item, read_tagged_item};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::{collections::HashMap, path::Path};
@@ -39,6 +39,28 @@ pub(crate) fn plan_publication_resolved(
     let item = read_project_item(root, publication_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Publication {publication_id} does not exist."))?;
+    plan_publication_item(
+        root,
+        &item,
+        format,
+        resolved_collections,
+        PublicationSourceKind::Publication,
+    )
+}
+
+/// A publication's plan with its unsaved `draft` content in place of the
+/// saved one, so its checks are of what the writer sees.
+pub(crate) fn plan_publication_draft(
+    root: &Path,
+    publication_id: &str,
+    draft: &serde_json::Value,
+    format: PublicationFormat,
+    resolved_collections: &HashMap<String, Vec<String>>,
+) -> Result<PublicationPlan, String> {
+    let mut item = read_project_item(root, publication_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Publication {publication_id} does not exist."))?;
+    item["content"] = draft.clone();
     plan_publication_item(
         root,
         &item,
@@ -119,6 +141,7 @@ pub(crate) fn plan_linked_pages(
         root_page_id: page_id.to_owned(),
         structure: Vec::new(),
         pages: Vec::new(),
+        tags: Vec::new(),
         collections: Vec::new(),
         listings: Vec::new(),
         assets: Vec::new(),
@@ -191,10 +214,30 @@ pub(crate) fn plan_linked_pages(
     if !progress(total, total) {
         return Err(stopped());
     }
+    plan.tags = plan_tags(root, &plan.pages)?;
     assign_routes(&mut plan)?;
     // Links, images and snippets are resolved when generation reads the pages.
     assert_plan_fresh(root, &plan)?;
     Ok(plan)
+}
+
+/// What a writer reads about a link to a page the export leaves out, naming it.
+fn outside_link_issue(
+    root: &Path,
+    id: &str,
+    unavailable: bool,
+    titles: &mut HashMap<String, String>,
+) -> String {
+    if unavailable {
+        return "links to a page that is missing or archived. Remove the link, or choose Keep link text for pages left out.".to_owned();
+    }
+    let title = titles
+        .entry(id.to_owned())
+        .or_insert_with(|| super::preflight::outside_page_title(root, id));
+    format!(
+        "links to {title}, which this export leaves out. {}",
+        super::preflight::OUTSIDE_LINK_HINT
+    )
 }
 
 /// Checks a linked-pages export from each page's stored facts: problems a
@@ -211,6 +254,7 @@ fn check_linked_facts(
     let unavailable: std::collections::HashSet<&str> =
         walked.unavailable.iter().map(String::as_str).collect();
     let mut issues = Vec::new();
+    let mut outside_titles = HashMap::<String, String>::new();
     let mut anchors = HashMap::new();
     for page in &walked.pages {
         if page.title.trim().is_empty() {
@@ -261,11 +305,12 @@ fn check_linked_facts(
             {
                 issue(
                     None,
-                    if unavailable.contains(id.as_str()) {
-                        format!("linked page {id} is missing or is not an active page.")
-                    } else {
-                        format!("linked page {id} is outside this Publication.")
-                    },
+                    outside_link_issue(
+                        root,
+                        id,
+                        unavailable.contains(id.as_str()),
+                        &mut outside_titles,
+                    ),
                 );
             }
         }
@@ -333,7 +378,7 @@ pub(crate) fn complete_linked_plan(
                         .ok_or_else(|| format!("Publication page {} is missing.", page.id))?;
                     if item["revision"].as_str() != Some(&page.revision) {
                         return Err(format!(
-                            "Page {} changed during Publication planning.",
+                            "Page {} changed during publication planning.",
                             page.id
                         ));
                     }
@@ -365,7 +410,7 @@ fn plan_publication_item(
     let publication_id = item["id"].as_str().ok_or("Publication has no ID.")?;
     if item["meta"]["type"] != "publication" || item["meta"]["state"] != "active" {
         return Err(format!(
-            "Item {publication_id} is not an active Publication."
+            "Item {publication_id} is not an active publication."
         ));
     }
     let content = validate_publication(&item["content"])?;
@@ -394,6 +439,7 @@ fn plan_publication_item(
         root_page_id: content.root_page_id.clone(),
         structure: Vec::new(),
         pages: Vec::new(),
+        tags: Vec::new(),
         collections: Vec::new(),
         listings: Vec::new(),
         assets: Vec::new(),
@@ -408,7 +454,7 @@ fn plan_publication_item(
     };
     let root_page = read_active_page(root, &content.root_page_id)?;
     if !include_page(&root_page, &content) {
-        return Err("The Publication's root page is excluded by a selection rule.".to_owned());
+        return Err("The publication's root page is excluded by a selection rule.".to_owned());
     }
     plan.pages
         .push(planned_page(&root_page, 0, None, &content)?);
@@ -431,6 +477,7 @@ fn plan_publication_item(
     {
         return Err("A site address is required before generating a blog feed.".to_owned());
     }
+    plan.tags = plan_tags(root, &plan.pages)?;
     assign_routes(&mut plan)?;
     if matches!(format, PublicationFormat::Site) {
         plan_listings(&mut plan)?;
@@ -463,7 +510,7 @@ pub(crate) fn assert_plan_fresh(root: &Path, plan: &PublicationPlan) -> Result<(
             {
                 if !check.query_row([id, revision], |row| row.get::<_, bool>(0))? {
                     return Err(crate::store::Error::Invalid(format!(
-                        "Item {id} changed during Publication planning."
+                        "Item {id} changed during publication planning."
                     )));
                 }
             }
@@ -571,6 +618,7 @@ fn capture_outline(
             page_size,
             feed,
             archives,
+            ..
         } => {
             let ids = resolved_collections
                 .get(id)
@@ -631,8 +679,22 @@ fn capture_outline(
     }
 }
 
+/// The planned pages' tags, named from their tag records.
+fn plan_tags(
+    root: &Path,
+    pages: &[PlannedPage],
+) -> Result<Vec<crate::domain::publication::plan::PlannedTag>, String> {
+    crate::domain::publication::plan::planned_tags(pages, |id| {
+        Ok(read_project_item(root, id)
+            .map_err(|error| error.to_string())?
+            .filter(|item| item["meta"]["type"] == "tag")
+            .and_then(|item| item["content"]["name"].as_str().map(str::to_owned)))
+    })
+}
+
+/// The page with its tags, which selection rules and listings read.
 fn read_active_page(root: &Path, id: &str) -> Result<Value, String> {
-    let item = read_project_item(root, id)
+    let item = read_tagged_item(root, id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Publication page {id} is missing."))?;
     if item["meta"]["type"] != "page" || item["meta"]["state"] != "active" {
@@ -1366,7 +1428,7 @@ mod tests {
         assert!(
             plan_publication(&root, &ids[3], PublicationFormat::Pdf)
                 .unwrap_err()
-                .contains("outside")
+                .contains("leaves out")
         );
         let site_plan = plan_publication(&root, &ids[3], PublicationFormat::Site).unwrap();
         assert_eq!(site_plan.links.len(), 1);

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub(super) struct Receipt {
     pub(super) origin: String,
     pub(super) head: Option<String>,
+    exchanged_at: Option<String>,
     tags: std::collections::BTreeMap<String, String>,
 }
 
@@ -36,6 +37,7 @@ impl History {
         let status = self.history_status_at(&repo)?;
         let head = status.head.clone();
         let synced = tag_match && receipt.head == head && !status.dirty;
+        let unconfirmed = self.upload_unconfirmed(origin.as_deref())?;
         let state = if outside.is_some() {
             "changed_outside_bluink"
         } else if origin.is_none() {
@@ -44,6 +46,10 @@ impl History {
             "syncing"
         } else if let Some(error) = &progress.error {
             error.state
+        } else if unconfirmed {
+            "upload_unconfirmed"
+        } else if self.access_required(origin.as_deref())? {
+            "access_token_required"
         } else if status.error.is_some() {
             "checkpoint_failed"
         } else if synced {
@@ -89,6 +95,9 @@ impl History {
                 }
             }
         }
+        let last_exchange_at = (origin.as_ref() == Some(&receipt.origin))
+            .then_some(receipt.exchanged_at)
+            .flatten();
         Ok(SyncStatus {
             origin,
             state: state.into(),
@@ -96,10 +105,36 @@ impl History {
             error,
             head,
             last_synced_head,
+            last_checkpoint_at: status.last_checkpoint_at,
+            last_exchange_at,
             decisions: 0, // Application fills this from the current index.
             recovery_refs,
             remote_head,
         })
+    }
+
+    fn upload_unconfirmed(&self, destination: Option<&str>) -> Result<bool> {
+        let Some(destination) = destination else {
+            return Ok(false);
+        };
+        self.canonical()?.read(|tx| {
+            Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM push_run WHERE destination=?1 AND phase IN ('staging','publishing'))", [destination], |row| row.get(0))?)
+        }).map_err(|error| failure(error.to_string()))
+    }
+
+    fn access_required(&self, destination: Option<&str>) -> Result<bool> {
+        let Some(destination) = destination else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            transport::Remote::parse(destination),
+            Ok(transport::Remote::Network(_))
+        ) && self
+            .access
+            .lock()
+            .map_err(|_| failure("Access token lock was poisoned"))?
+            .as_ref()
+            .is_none_or(|(configured, _)| configured != destination))
     }
 
     pub(crate) fn configure_sync(&self, request: &ConfigureSync) -> Result<SyncStatus> {
@@ -107,70 +142,68 @@ impl History {
             .sync_serial
             .lock()
             .map_err(|_| failure("Sync lock was poisoned"))?;
-        let serial = self
-            .serial
-            .lock()
-            .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), io::LockMode::Exclusive)
-            .map_err(|error| failure(format!("{error:#}")))?;
+        let _transfer = super::transfer_lock(&repo)?;
         if let Some(url) = &request.origin {
             let remote = transport::Remote::parse(url)?;
             if request.create.unwrap_or(false) {
                 remote.initialize()?;
             }
-            let auth = self.auth(&remote)?;
+            let exchange = self.exchange_for(url, request.access.as_ref())?;
+            if matches!(remote, transport::Remote::Network(_)) && exchange.access.is_none() {
+                return Err(failure(
+                    "Enter an access token and confirm the repository is private.",
+                ));
+            }
+            let fetched = transport::fetch(&repo, &remote, &exchange)?;
+            let _process = super::git_lock(&repo)?;
             let old_origin = origin(&repo)?;
-            let fetched = transport::fetch(&repo, &remote, &auth)?;
             if let Some(head) = fetched.head {
                 let incoming = super::validation::config_at(&repo, head)?;
                 let current = self
                     .canonical()?
                     .read(crate::store::project::read_config)
                     .map_err(|error| failure(error.to_string()))?;
+                // Another project, or this one without shared history, is joined
+                // from the command line into a project of its own.
+                let join = format!(
+                    "To write in it on this device, run bluink sync clone \"{url}\" <new folder>, then close Bluink and start it with bluink -P <new folder>."
+                );
                 if incoming["id"] != current["id"] {
-                    return Err(failure(
-                        "The destination belongs to another project. Open it as a separate project.",
-                    ));
+                    return Err(failure(format!(
+                        "The destination holds another project. {join}"
+                    )));
                 }
                 let local = repository::head(&repo)?
                     .ok_or_else(|| failure("Create a checkpoint before connecting"))?;
                 repo.merge_base(local, head).map_err(|_| {
-                    failure("The destination has unrelated history. Open it separately.")
+                    failure(format!(
+                        "The destination holds this project without its shared history. {join}"
+                    ))
                 })?;
-            }
-            if fetched.head.is_none() && old_origin.as_ref() != Some(url) {
-                let mut heads = super::history_refs(&repo)?;
-                heads.extend(repository::head(&repo)?);
-                if transport::usage_for_pointers(&repo, &self.inventory(&repo, &heads, Some(&[]))?)?
-                    .1
-                    > 0
-                {
-                    let old=old_origin.as_ref().ok_or_else(||failure("Download missing historical attachments from the previous destination before connecting an empty repository"))?;
-                    let source = transport::Remote::parse(old)?;
-                    self.transfer_cached(
-                        &repo,
-                        &source,
-                        &self.auth(&source)?,
-                        &heads,
-                        transport::Direction::Download,
-                        true,
-                    )?;
-                }
             }
             if old_origin.is_some() {
                 repo.remote_set_url("origin", url)?;
             } else {
                 repo.remote("origin", url)?;
             }
+            *self
+                .access
+                .lock()
+                .map_err(|_| failure("Access token lock was poisoned"))? =
+                exchange.access.map(|access| (url.clone(), access));
         } else if origin(&repo)?.is_some() {
+            let _process = super::git_lock(&repo)?;
             repo.remote_delete("origin")?;
+            *self
+                .access
+                .lock()
+                .map_err(|_| failure("Access token lock was poisoned"))? = None;
         }
         *self
             .sync_state
             .lock()
             .map_err(|_| failure("Sync state lock was poisoned"))? = Progress::default();
-        drop(serial);
         self.sync_status()
     }
 
@@ -238,6 +271,7 @@ pub(super) fn write_receipt(
         &Receipt {
             origin,
             head: Some(head.to_string()),
+            exchanged_at: Some(crate::time::format_seconds(jiff::Timestamp::now())),
             tags: tag_names(tags),
         },
     )

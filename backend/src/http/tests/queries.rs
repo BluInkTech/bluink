@@ -5,7 +5,7 @@ use crate::structured_query::fixtures::{asc, criteria, desc, field, term};
 
 use super::support::*;
 use axum::http::StatusCode;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 #[test]
@@ -104,7 +104,7 @@ fn task_index_keeps_page_owned_tasks_when_prose_is_replaced() {
     assert_eq!(
         f.call(
             "query_note_tasks",
-            json!({"query":criteria([field("tag", "missing")]),"status":"open"})
+            json!({"query":criteria([field("tag", "01a0e2a0-0000-7000-8000-00000000dead")]),"status":"open"})
         )["count"],
         0
     );
@@ -128,6 +128,10 @@ fn task_index_keeps_page_owned_tasks_when_prose_is_replaced() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep each end-to-end scenario together so setup, failure checks and cleanup remain visible."
+)]
 fn named_facets_and_custom_properties_preserve_inference_counts_and_query_analysis() {
     let f = Fixture::new(false);
     f.call(
@@ -135,31 +139,45 @@ fn named_facets_and_custom_properties_preserve_inference_counts_and_query_analys
         json!({"key":"author","valueType":"text"}),
     );
     let target = f.page("Target", "Target");
-    let source=f.call("create_item",json!({"meta":{"type":"page","title":"Source","author":"Roberto Bolaño"},"tags":["research_methods"],"content":{"document": {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Tagged source","marks":[{"type":"link","attrs":{"href":format!("/?note={}",target["id"].as_str().unwrap())}}]}]}]}}}));
+    let methods = f.tag("Research methods");
+    let other = f.tag("Other");
+    let source=f.call("create_item",json!({"meta":{"type":"page","title":"Source","author":"Roberto Bolaño"},"tags":[methods, other],"content":{"document": {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Tagged source","marks":[{"type":"link","attrs":{"href":format!("/?note={}",target["id"].as_str().unwrap())}}]}]}]}}}));
+    // Tag counts are keyed by tag ID, and chosen tags are IDs too.
     assert_eq!(
         f.call(
             "read_facet_counts",
             json!({"kind":"tag","keys":[],"sourceType":"page"})
         ),
-        json!([{"key":"research_methods","count":1}])
+        json!([{"key":other,"count":1},{"key":methods,"count":1}])
     );
-    let tags = json!([{"key":"research_methods","kind":"tag","usageCount":1,"inferred":true}]);
-    assert_eq!(f.call("list_facets", json!({"kind":"tag"})), tags);
-    f.call("create_facet", json!({"kind":"tag","key":"unused"}));
     assert_eq!(
-        f.call("list_facets", json!({"kind":"tag"})),
-        json!([tags[0],{"key":"unused","kind":"tag","usageCount":0,"inferred":false}])
+        f.call(
+            "read_facet_counts",
+            json!({"kind":"tag","keys":[methods],"sourceType":"page"})
+        ),
+        json!([{"key":other,"count":1}])
     );
-    f.call("remove_facet", json!({"kind":"tag","key":"unused"}));
-    assert_eq!(f.call("list_facets", json!({"kind":"tag"})), tags);
-    f.call("create_facet", json!({"kind":"label","key":"review"}));
-    assert_eq!(f.call("list_facets", json!({"kind":"tag"})), tags);
+    // Tags list by name.
+    let tags = json!([
+        {"id":other,"name":"Other","usageCount":1,"inferred":false},
+        {"id":methods,"name":"Research methods","usageCount":1,"inferred":false}
+    ]);
+    assert_eq!(f.call("list_tags", json!({})), tags);
+    let unused = f.tag("Unused");
     assert_eq!(
-        f.call("list_facets", json!({"kind":"label"})),
-        json!([{"key":"review","kind":"label","usageCount":0,"inferred":false}])
+        f.call("list_tags", json!({})),
+        json!([tags[0], tags[1], {"id":unused,"name":"Unused","usageCount":0,"inferred":false}])
     );
-    f.call("remove_facet", json!({"kind":"label","key":"review"}));
-    assert_eq!(f.call("list_facets", json!({"kind":"label"})), json!([]));
+    f.call("remove_tag", json!({"id":unused}));
+    assert_eq!(f.call("list_tags", json!({})), tags);
+    f.call("create_facet", json!({"key":"review"}));
+    assert_eq!(f.call("list_tags", json!({})), tags);
+    assert_eq!(
+        f.call("list_facets", json!({})),
+        json!([{"key":"review","usageCount":0,"inferred":false}])
+    );
+    f.call("relabel_paragraphs", json!({"from":"review"}));
+    assert_eq!(f.call("list_facets", json!({})), json!([]));
     let fields = f.call("read_metadata_fields", json!({}));
     assert!(fields[1]["revision"].is_string());
     assert_eq!(
@@ -177,9 +195,9 @@ fn named_facets_and_custom_properties_preserve_inference_counts_and_query_analys
             .any(|field| field["key"] == "status" && field["system"] == true)
     );
     for query in [
-        criteria([field("tag", "research_methods")]),
+        criteria([field("tag", &methods)]),
         criteria([field("author", "Roberto Bolaño")]),
-        criteria([field("tag", "research_methods")]).sorted([desc("modified")]),
+        criteria([field("tag", &methods)]).sorted([desc("modified")]),
     ] {
         let result = f.call("query_items", json!({"query":query}));
         assert_eq!(result["items"].as_array().unwrap().len(), 1);
@@ -188,7 +206,7 @@ fn named_facets_and_custom_properties_preserve_inference_counts_and_query_analys
     assert_eq!(
         f.call(
             "query_items",
-            json!({"query":criteria([field("tag", "missing")])})
+            json!({"query":criteria([field("tag", "01a0e2a0-0000-7000-8000-00000000dead")])})
         )["items"],
         json!([])
     );
@@ -297,43 +315,17 @@ fn query_paging_is_bounded_and_calendar_rejects_impossible_dates() {
 }
 
 #[test]
-fn direct_pins_are_applied_before_sorted_paging() {
-    let f = Fixture::new(false);
-    let view = f.call(
-        "create_item",
-        json!({"meta":{"type":"workspace","title":"Pinned view"},"content":{}}),
-    );
-    let alpha = f.page("Alpha", "Alpha");
-    let pinned=f.call("create_item",json!({"meta":{"type":"page","title":"Zulu"},"content":page_content("Pinned Zulu"),"pins":[view["id"]]}));
-    let beta = f.page("Beta", "Beta");
-    let first = f.call(
-        "query_items",
-        json!({"query":criteria([field("type", "page")]).sorted([asc("title")]),"limit":2,"offset":0,"pinScopeId":view["id"]}),
-    );
-    assert_eq!(first["pinnedCount"], 1);
-    assert_eq!(ids(&first), json!([pinned["id"], alpha["id"]]));
-    assert_eq!(ids(&f.call("query_items",json!({"query":criteria([field("type", "page")]).sorted([asc("title")]),"limit":2,"offset":2,"pinScopeId":view["id"]}))),json!([beta["id"]]));
-    assert_eq!(
-        ids(&f.call(
-            "query_items",
-            json!({"query":criteria([field("type", "page"), crate::structured_query::fixtures::pinned()]),"limit":10,"offset":0,"pinScopeId":view["id"]})
-        )),
-        json!([pinned["id"]])
-    );
-}
-
-#[test]
 fn committed_activity_survives_reopen_and_counts_task_completion_once() {
     let mut f = Fixture::new(false);
     let note = f.page("Activity note", "one two");
     let edited=f.call("update_item",json!({"id":note["id"],"version":note["version"],"meta":note["meta"],"content":page_content("one two three four")}));
-    let now = Utc::now();
-    let day = now.format("%Y-%m-%d").to_string();
+    let now = Timestamp::now();
+    let day = crate::time::utc_date(now).to_string();
     let task = f.call(
         "mutate_note_task",
         json!({"noteId":note["id"],"change":{"kind":"create","text":"A daily goal"}}),
     );
-    f.call("mutate_note_task",json!({"noteId":note["id"],"change":{"kind":"complete","taskId":task["id"],"revision":task["version"]}}));
+    let completed = f.call("mutate_note_task",json!({"noteId":note["id"],"change":{"kind":"complete","taskId":task["id"],"revision":task["version"]}}));
     assert_eq!(
         f.call("read_item", json!({"id":note["id"]}))["version"],
         edited["version"]
@@ -356,13 +348,39 @@ fn committed_activity_survives_reopen_and_counts_task_completion_once() {
     let details = f.call("read_dashboard_day_details", json!({"date":day}));
     assert_eq!(ids(&details), json!([note["id"]]));
     assert_eq!(details["items"][0]["tasksCompleted"], 1);
-    assert_eq!(
+    let scope = criteria([
+        field("type", "page"),
+        field("state", "active"),
+        term("activity"),
+    ]);
+    let expect_completion_dates = || {
+        for (granularity, date) in [("day", day.as_str()), ("month", &day[..7])] {
+            assert_eq!(
+                f.call(
+                    "read_calendar_buckets",
+                    json!({"query":scope,"field":"completed","startDate":day,"endDate":day,"granularity":granularity})
+                ),
+                json!({"buckets":[{"date":date,"count":1}]})
+            );
+            let mut query = scope.clone();
+            query.clauses.push(field("completed", date));
+            assert_eq!(
+                ids(&f.call("query_items", json!({"query":query}))),
+                json!([note["id"]])
+            );
+        }
+    };
+    expect_completion_dates();
+    let completed_tasks = || {
         f.call(
-            "read_calendar_buckets",
-            json!({"field":"completed","startDate":day,"endDate":day,"granularity":"month"})
-        ),
-        json!({"buckets":[{"date":&day[..7],"count":1}]})
-    );
+            "query_note_tasks",
+            json!({"query":scope,"taskQuery":criteria([field("completed", &day)]),"status":"completed"}),
+        )
+    };
+    assert_eq!(completed_tasks()["items"][0]["taskId"], task["id"]);
+    f.call("mutate_note_task",json!({"noteId":note["id"],"change":{"kind":"reopen","taskId":task["id"],"revision":completed["version"]}}));
+    assert_eq!(completed_tasks()["count"], 0);
+    expect_completion_dates();
     f.error(
         "read_dashboard_analytics",
         json!({"startDate":"2026-02-30","endDate":day}),
@@ -403,4 +421,56 @@ fn paragraph_labels_retain_formatting_and_support_shared_classification_and_remo
     let remaining = f.call("query_label_passages", json!({"label":"bibliography_key"}));
     assert_eq!(remaining["count"], 1);
     assert_eq!(remaining["items"][0]["itemId"], second["id"]);
+}
+
+#[test]
+fn upcoming_holds_tasks_starting_later_and_each_open_task_is_in_one_list() {
+    let f = Fixture::new(false);
+    let note = f.page("Plans", "Things to do");
+    // Two days or more either way, so the project's time zone can't move a date across today.
+    let today: jiff::civil::Date = Timestamp::now().to_string()[..10].parse().unwrap();
+    let day = |offset: i64| (today + jiff::Span::new().days(offset)).to_string();
+    let task = |text: &str, meta: Value| {
+        let created = f.call(
+            "mutate_note_task",
+            json!({"noteId":note["id"],"change":{"kind":"create","text":text}}),
+        );
+        if meta.as_object().is_some_and(|meta| !meta.is_empty()) {
+            f.call(
+                "update_item_meta",
+                json!({"id":created["id"],"version":created["version"],"meta":meta}),
+            );
+        }
+    };
+    task("Overdue", json!({"due_date": day(-2)}));
+    task("Due later", json!({"due_date": day(4)}));
+    task("Starts soon", json!({"start_date": day(2)}));
+    task("Started", json!({"start_date": day(-3)}));
+    task("Someday", json!({}));
+    // Due later and starting later, in the order they next ask for attention.
+    let list = |clauses: Value| {
+        let found = f.call(
+            "query_note_tasks",
+            json!({"query":criteria([field("type", "page")]),"taskQuery":{"version":1,"clauses":clauses,"sort":[]},"status":"open"}),
+        );
+        found["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let due = list(
+        json!([{"polarity":"required","predicate":{"kind":"field","field":"due_date","operator":"lte","value":"today"}}]),
+    );
+    let upcoming = list(
+        json!([{"polarity":"required","predicate":{"kind":"field","field":"due_or_start","operator":"gt","value":"today"}}]),
+    );
+    let anytime = list(json!([
+        {"polarity":"excluded","predicate":{"kind":"has","field":"due_date"}},
+        {"polarity":"excluded","predicate":{"kind":"field","field":"start_date","operator":"gt","value":"today"}}
+    ]));
+    assert_eq!(due, ["Overdue"]);
+    assert_eq!(upcoming, ["Starts soon", "Due later"]);
+    assert_eq!(anytime, ["Started", "Someday"]);
 }

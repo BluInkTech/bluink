@@ -150,11 +150,8 @@ fn whole_declaration(
     provisional: &Fragment,
     choice: &Fragment,
 ) -> Result<(), ResolveError> {
-    if current["meta"]["type"] != "page"
-        && !crate::domain::project::named_items::is_named(
-            current["meta"]["type"].as_str().unwrap_or_default(),
-        )
-    {
+    let kind = current["meta"]["type"].as_str().unwrap_or_default();
+    if kind != "page" && kind != "tag" && !crate::domain::project::named_items::is_named(kind) {
         return Err(ResolveError::Unsupported(
             "Whole-item dependency choice must be a declaration".into(),
         ));

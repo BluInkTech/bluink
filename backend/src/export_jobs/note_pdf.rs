@@ -181,7 +181,7 @@ mod tests {
                 PdfProfile::Default
             )
             .unwrap_err()
-            .contains("outside this Publication")
+            .contains("which this export leaves out")
         );
         let plan = plan_page(
             &root,

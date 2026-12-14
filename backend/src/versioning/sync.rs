@@ -3,7 +3,7 @@
 //! Provider-neutral synchronization. Fetch/merge preparation holds no canonical
 //! mutation gate; acceptance reuses the durable restore publication journal.
 use super::{History, Result, failure, repository, transport};
-use crate::store::io::{self, LockMode};
+use crate::store::io;
 use git2::{Oid, Repository};
 use std::collections::BTreeMap;
 
@@ -12,12 +12,13 @@ type Files = BTreeMap<String, Oid>;
 const PENDING: &str = "refs/bluink/pending/sync";
 
 mod assets;
-pub(crate) mod auth;
 mod candidate;
 mod cloning;
 mod decisions;
+mod exchange;
 pub(crate) mod model;
 mod packages;
+mod publication;
 mod state;
 pub(super) use state::origin;
 #[cfg(test)]
@@ -44,87 +45,29 @@ pub(crate) struct Prepared {
 }
 
 impl History {
-    fn inventory(
-        &self,
-        repo: &Repository,
-        heads: &[Oid],
-        exclude: Option<&[Oid]>,
-    ) -> Result<Vec<super::lfs::Pointer>> {
-        let canonical = self.canonical()?;
-        let mut work = super::checkpoints::inventory::Work::default();
-        let objects = match exclude {
-            Some(known) => {
-                super::checkpoints::inventory::history(repo, &canonical, heads, known, &mut work)?
-            }
-            None => super::checkpoints::inventory::current(repo, &canonical, heads, &mut work)?,
-        };
-        tracing::debug!(
-            operation = "sync.inventory",
-            required_objects = objects.len(),
-            commit_diffs = work.commit_diffs,
-            pointer_blobs = work.pointer_blobs,
-            tree_shard_fills = work.shard_fills,
-            "Prepared attachment inventory"
-        );
-        Ok(objects)
-    }
-
-    fn transfer_cached(
-        &self,
-        repo: &Repository,
-        remote: &transport::Remote,
-        auth: &transport::Auth,
-        heads: &[Oid],
-        direction: transport::Direction,
-        history: bool,
-    ) -> Result<()> {
-        let objects = self.inventory(repo, heads, history.then_some(&[]))?;
-        transport::transfer_pointers(repo, remote, auth, &objects, direction)
-    }
-
-    pub(super) fn ensure_history_attachments(&self, repo: &Repository, commit: Oid) -> Result<()> {
-        let objects = self.inventory(repo, &[commit], None)?;
-        if transport::usage_for_pointers(repo, &objects)?.1 == 0 {
-            return Ok(());
-        }
-        let origin = state::origin(repo)?.ok_or_else(||failure("This checkpoint needs attachments that are not available offline. Connect its sync destination to download them."))?;
-        let remote = transport::Remote::parse(&origin)?;
-        transport::transfer_pointers(
-            repo,
-            &remote,
-            &self.auth(&remote)?,
-            &objects,
-            transport::Direction::Download,
-        )
-    }
-
-    pub(super) fn ensure_history_asset(
-        &self,
-        repo: &Repository,
-        pointer: &super::lfs::Pointer,
-    ) -> Result<()> {
-        if pointer.available_path(repo.path())?.is_some() {
-            return Ok(());
-        }
-        let origin = state::origin(repo)?.ok_or_else(||failure("This attachment is not available offline. Connect its sync destination to download it."))?;
-        let remote = transport::Remote::parse(&origin)?;
-        transport::transfer_pointers(
-            repo,
-            &remote,
-            &self.auth(&remote)?,
-            std::slice::from_ref(pointer),
-            transport::Direction::Download,
-        )
-    }
     pub(crate) fn claim_automatic_sync(&self) -> Result<bool> {
         let repo = crate::versioning::checkpoints::open(&self.root)?;
-        if state::origin(&repo)?.is_none() {
+        let Some(origin) = state::origin(&repo)? else {
+            return Ok(false);
+        };
+        if matches!(
+            transport::Remote::parse(&origin)?,
+            transport::Remote::Network(_)
+        ) && self.exchange_for(&origin, None)?.access.is_none()
+        {
             return Ok(false);
         }
         let mut progress = self
             .sync_state
             .lock()
             .map_err(|_| failure("Sync state lock was poisoned"))?;
+        if progress
+            .error
+            .as_ref()
+            .is_some_and(|error| error.state == "authentication_failed")
+        {
+            return Ok(false);
+        }
         let now = std::time::Instant::now();
         if progress
             .last_automatic_attempt
@@ -146,73 +89,57 @@ impl History {
         drop(progress);
         Ok(due)
     }
-    pub(crate) fn history_download(&self) -> Result<model::HistoryDownload> {
+    pub(crate) fn prepare_sync(&self) -> Result<Prepared> {
+        self.sync_phase("Fetching")?;
+        let repo = crate::versioning::checkpoints::open(&self.root)?;
+        let _transfer = transfer_lock(&repo)?;
         let serial = self
             .serial
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
-        let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let mut heads =
-            vec![repository::head(&repo)?.ok_or_else(|| failure("Project has no checkpoint"))?];
-        heads.extend(history_refs(&repo)?);
-        drop(serial);
-        let (reachable_bytes, missing_bytes) =
-            transport::usage_for_pointers(&repo, &self.inventory(&repo, &heads, Some(&[]))?)?;
-        Ok(model::HistoryDownload {
-            reachable_bytes,
-            missing_bytes,
-        })
-    }
-    pub(crate) fn prepare_sync(&self) -> Result<Prepared> {
-        self.sync_phase("Fetching")?;
-        let _serial = self
-            .serial
-            .lock()
-            .map_err(|_| failure("History worker lock was poisoned"))?;
-        let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
-            .map_err(|error| failure(format!("{error:#}")))?;
+        let process = git_lock(&repo)?;
         let origin =
             state::origin(&repo)?.ok_or_else(|| failure("Choose a sync destination first"))?;
         let remote = transport::Remote::parse(&origin)?;
-        let auth = self.auth(&remote)?;
+        let exchange = self.exchange_for(&origin, None)?;
         self.checkpoint_locked(&repo)
             .map_err(|e| e.classified("checkpoint_failed"))?;
         let head = repository::head(&repo)?.ok_or_else(|| failure("Project has no checkpoint"))?;
-        let generation = self.generation()?;
-        let incoming = transport::fetch(&repo, &remote, &auth).map_err(|e| {
+        let generation = self.content_generation()?;
+        drop(process);
+        drop(serial);
+        let incoming = transport::fetch(&repo, &remote, &exchange).map_err(|e| {
             e.classified(if matches!(remote, transport::Remote::Local(_)) {
                 "destination_unavailable"
             } else {
                 "offline"
             })
         })?;
+        let _serial = self
+            .serial
+            .lock()
+            .map_err(|_| failure("History worker lock was poisoned"))?;
+        let _process = git_lock(&repo)?;
+        transport::keep_incoming(&repo, &incoming)?;
+        publication::confirm(&repo, self.canonical()?.as_ref(), &origin, &incoming)?;
+        if repository::head(&repo)? != Some(head) {
+            return Err(failure("Local history changed while fetching. Try again.")
+                .classified("local_changed"));
+        }
         self.record_remote_head(incoming.head)?;
         check_remote_history(&repo, &origin, incoming.head)?;
         if let Some(other) = incoming.head
             && other != head
             && !repo.graph_descendant_of(head, other)?
-        {
-            if validation::config_at(&repo, other)?["id"]
+            && validation::config_at(&repo, other)?["id"]
                 != validation::config_at(&repo, head)?["id"]
-            {
-                retain_history(&repo, head)?;
-                retain_history(&repo, other)?;
-                return Err(failure(
-                    "Destination belongs to another project; both histories are preserved",
-                )
-                .classified("remote_changed"));
-            }
-            self.sync_phase("Downloading attachments")?;
-            self.transfer_cached(
-                &repo,
-                &remote,
-                &auth,
-                &[other],
-                transport::Direction::Download,
-                false,
+        {
+            retain_history(&repo, head)?;
+            retain_history(&repo, other)?;
+            return Err(failure(
+                "Destination belongs to another project; both histories are preserved",
             )
-            .map_err(|e| e.classified("attachments_unavailable"))?;
+            .classified("remote_changed"));
         }
         let (candidate, merged) = match incoming.head {
             None => (head, None),
@@ -229,18 +156,6 @@ impl History {
         // read barrier. Packing and restart cannot discard accepted candidates.
         repo.reference(PENDING, candidate, true, "Prepared sync")?;
         if candidate != head {
-            if Some(candidate) != incoming.head {
-                self.sync_phase("Downloading attachments")?;
-                self.transfer_cached(
-                    &repo,
-                    &remote,
-                    &auth,
-                    &[candidate],
-                    transport::Direction::Download,
-                    false,
-                )
-                .map_err(|e| e.classified("attachments_unavailable"))?;
-            }
             validate_incoming(&repo, head, candidate, merged)?;
         }
         check_tags(&repo, &incoming.tags, candidate)?;
@@ -301,13 +216,11 @@ impl History {
         )?;
         let changes = tree_changes(&current, &files);
         let tree = repository::changed_tree(repo, Some(head), &changes)?;
-        let incoming = repo.find_commit(other)?;
-        let device = candidate::device_name(&incoming);
         let message = if changes.is_empty() {
-            format!("Joined history from {device}")
+            "Joined history".to_owned()
         } else {
             format!(
-                "Merged changes from {device}: {}",
+                "Merged changes: {}",
                 super::checkpoint::change_summary(&changes)
             )
         };
@@ -322,7 +235,7 @@ impl History {
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _process = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         if state::origin(&repo)? != prepared.origin {
             return Err(failure("Sync destination changed during preparation"));
@@ -353,44 +266,86 @@ impl History {
     }
 
     pub(crate) fn push_sync(&self, prepared: &Prepared) -> Result<()> {
-        self.sync_phase("Uploading attachments")?;
-        let _serial = self
+        self.publish_sync(
+            prepared.origin.as_deref(),
+            prepared.remote_head,
+            &prepared.tags,
+        )
+    }
+
+    pub(crate) fn push_on_close(&self) -> Result<()> {
+        let _sync = match self.sync_serial.try_lock() {
+            Ok(lock) => lock,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _active = self
+                    .sync_serial
+                    .lock()
+                    .map_err(|_| failure("Sync lock was poisoned"))?;
+                return Ok(());
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(failure("Sync lock was poisoned"));
+            }
+        };
+        let repo = crate::versioning::checkpoints::open(&self.root)?;
+        let Some(origin) = state::origin(&repo)? else {
+            return Ok(());
+        };
+        self.publish_sync(Some(&origin), None, &BTreeMap::new())
+    }
+
+    fn publish_sync(
+        &self,
+        expected_origin: Option<&str>,
+        remote_head: Option<Oid>,
+        remote_tags: &BTreeMap<String, Oid>,
+    ) -> Result<()> {
+        self.sync_phase("Pushing")?;
+        let repo = crate::versioning::checkpoints::open(&self.root)?;
+        let _transfer = transfer_lock(&repo)?;
+        let serial = self
             .serial
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
-        let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
-            .map_err(|error| failure(format!("{error:#}")))?;
+        let process = git_lock(&repo)?;
         // Include saves made during preparation/application before attempting
         // the next push. A rejected merge remains a parent of this checkpoint.
         self.checkpoint_locked(&repo)?;
         let head = repository::head(&repo)?.ok_or_else(|| failure("Project has no checkpoint"))?;
         let origin = state::origin(&repo)?.ok_or_else(|| failure("No sync destination"))?;
         let remote = transport::Remote::parse(&origin)?;
-        let auth = self.auth(&remote)?;
+        let exchange = self.exchange_for(&origin, None)?;
+        if matches!(remote, transport::Remote::Network(_)) && exchange.access.is_none() {
+            return Err(failure("Enter an access token for this repository.")
+                .classified("access_token_required"));
+        }
         let tags = tags(&repo)?;
-        if Some(head) != prepared.remote_head || tags != prepared.tags {
-            let mut heads = vec![head];
-            let mut known: Vec<_> = prepared.remote_head.into_iter().collect();
-            if tags != prepared.tags {
-                for (name, oid) in &tags {
-                    if prepared.tags.get(name) != Some(oid) {
-                        heads.push(*oid);
-                    }
-                }
-                known.extend(prepared.tags.values().copied());
-            }
-            let objects = self.inventory(&repo, &heads, Some(&known))?;
-            transport::transfer_pointers(
+        if expected_origin != Some(&origin) {
+            return Err(failure("Sync destination changed. Try again.").classified("local_changed"));
+        }
+        let store = self.canonical()?;
+        if Some(head) != remote_head || &tags != remote_tags {
+            publication::record(&store, &origin, head, &tags)?;
+            drop(process);
+            drop(serial);
+            transport::push(&repo, &remote, &exchange, head, &tags)?;
+            let _serial = self
+                .serial
+                .lock()
+                .map_err(|_| failure("History worker lock was poisoned"))?;
+            let _process = git_lock(&repo)?;
+            state::write_receipt(&repo, origin.clone(), head, &tags)?;
+            publication::confirm(
                 &repo,
-                &remote,
-                &auth,
-                &objects,
-                transport::Direction::Upload,
-            )
-            .map_err(|e| e.classified("attachments_unavailable"))?;
-            self.sync_phase("Pushing")?;
-            transport::push(&repo, &remote, &auth, head, &tags)?;
+                &store,
+                &origin,
+                &transport::Fetched {
+                    head: Some(head),
+                    tags,
+                },
+            )?;
+            self.record_remote_head(Some(head))?;
+            return release_pending(&repo, &store);
         }
         state::write_receipt(&repo, origin, head, &tags)?;
         self.record_remote_head(Some(head))?;
@@ -404,44 +359,19 @@ impl History {
             .lock()
             .map_err(|_| failure("History worker lock was poisoned"))?;
         let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let _process = io::lock_file(&repo.path().join("bluink.lock"), LockMode::Exclusive)
+        let _process = io::lock_file(&repo.path().join("bluink.lock"))
             .map_err(|error| failure(format!("{error:#}")))?;
         release_pending(&repo, self.canonical()?.as_ref())
     }
+}
 
-    pub(crate) fn download_history_assets(&self) -> Result<model::SyncStatus> {
-        let _sync = self
-            .sync_serial
-            .lock()
-            .map_err(|_| failure("Sync lock was poisoned"))?;
-        let result = self.download_history();
-        let status = self.finish_sync(result.as_ref().err().cloned())?;
-        result?;
-        Ok(status)
-    }
+pub(super) fn transfer_lock(repo: &Repository) -> Result<std::fs::File> {
+    io::lock_file(&repo.path().join("bluink-transfer.lock"))
+        .map_err(|error| failure(format!("{error:#}")))
+}
 
-    fn download_history(&self) -> Result<()> {
-        self.sync_phase("Downloading history attachments")?;
-        let _serial = self
-            .serial
-            .lock()
-            .map_err(|_| failure("History worker lock was poisoned"))?;
-        let repo = crate::versioning::checkpoints::open(&self.root)?;
-        let origin =
-            state::origin(&repo)?.ok_or_else(|| failure("Choose a sync destination first"))?;
-        let remote = transport::Remote::parse(&origin)?;
-        let auth = self.auth(&remote)?;
-        let mut heads = vec![repository::head(&repo)?.ok_or_else(|| failure("No history"))?];
-        heads.extend(history_refs(&repo)?);
-        self.transfer_cached(
-            &repo,
-            &remote,
-            &auth,
-            &heads,
-            transport::Direction::Download,
-            true,
-        )
-    }
+pub(super) fn git_lock(repo: &Repository) -> Result<std::fs::File> {
+    io::lock_file(&repo.path().join("bluink.lock")).map_err(|error| failure(format!("{error:#}")))
 }
 
 /// A merge reuses its file maps to validate the candidate against the accepted head.
@@ -537,21 +467,6 @@ fn retain_history(repo: &Repository, id: Oid) -> Result<()> {
         }
         Err(error) => Err(error.into()),
     }
-}
-
-fn history_refs(repo: &Repository) -> Result<Vec<Oid>> {
-    let mut ids = Vec::new();
-    for reference in repo.references()? {
-        let reference = reference?;
-        let name = reference.name()?;
-        if name.starts_with("refs/bluink/")
-            || name.starts_with("refs/tags/bluink/versions/")
-            || name.starts_with("refs/remotes/")
-        {
-            ids.push(reference.peel_to_commit()?.id());
-        }
-    }
-    Ok(ids)
 }
 
 fn check_tags(repo: &Repository, incoming: &BTreeMap<String, Oid>, candidate: Oid) -> Result<()> {

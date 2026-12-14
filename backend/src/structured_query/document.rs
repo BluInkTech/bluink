@@ -7,6 +7,8 @@ mod tests;
 
 use std::collections::HashSet;
 
+use crate::domain::project::identity::is_item_id;
+
 pub(crate) use crate::domain::project::query::{
     Comparison, ConditionDiagnostic, Predicate, QueryDocument, QuerySort, SortDirection, TextMode,
 };
@@ -21,10 +23,13 @@ fn diagnostic(path: impl Into<String>, message: impl Into<String>) -> ConditionD
     }
 }
 
-fn has_entry_separator(value: &str) -> bool {
-    value
-        .chars()
-        .any(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '"'))
+pub(crate) fn is_text_term(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains([' ', '\t', '\r', '\n', '"', ':', '(', ')'])
+        && !value.starts_with(['+', '-'])
+        && !["AND", "OR", "NOT"]
+            .iter()
+            .any(|word| value.eq_ignore_ascii_case(word))
 }
 
 impl QueryDocument {
@@ -57,7 +62,7 @@ impl QueryDocument {
                             || super::is_relative_date(value)
                             || (kind != Type::Date
                                 && (!builtin || *operator != Comparison::Match)
-                                && chrono::DateTime::parse_from_rfc3339(value).is_ok());
+                                && crate::time::parse_instant_millis(value).is_ok());
                         if valid {
                             None
                         } else {
@@ -101,8 +106,8 @@ impl QueryDocument {
                 diagnostics.push(diagnostic(&path, format!("Unknown query field `{field}`")));
             }
             let invalid = match predicate {
-                Predicate::Tag { key } if !super::is_tag_key(key) => {
-                    Some("Tags must be lowercase snake-case paths.")
+                Predicate::Tag { id } if !is_item_id(id) => {
+                    Some("This search names a tag that does not exist.")
                 }
                 Predicate::Label { key } if !super::is_flat_facet_key(key) => {
                     Some("Labels must be lowercase snake-case keys.")
@@ -110,15 +115,7 @@ impl QueryDocument {
                 Predicate::Text {
                     value,
                     mode: TextMode::Terms,
-                } if value.is_empty()
-                    || has_entry_separator(value)
-                    || value.contains(':')
-                    || value.starts_with(['+', '-'])
-                    || value.contains(['(', ')'])
-                    || ["AND", "OR", "NOT"]
-                        .iter()
-                        .any(|word| value.eq_ignore_ascii_case(word)) =>
-                {
+                } if !is_text_term(value) => {
                     Some("Use one text term, or choose Phrase for literal text.")
                 }
                 Predicate::Text {
@@ -138,10 +135,8 @@ impl QueryDocument {
                 {
                     Some("Unknown item state.")
                 }
-                Predicate::Field { field, value, .. }
-                    if field == "tag" && !super::is_tag_key(value) =>
-                {
-                    Some("Tags must be lowercase snake-case paths.")
+                Predicate::Field { field, value, .. } if field == "tag" && !is_item_id(value) => {
+                    Some("This search names a tag that does not exist.")
                 }
                 Predicate::Field { field, value, .. }
                     if field == "label" && !super::is_flat_facet_key(value) =>

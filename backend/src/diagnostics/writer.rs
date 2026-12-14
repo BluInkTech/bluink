@@ -88,16 +88,23 @@ fn console_line(event: &DiagnosticEvent, color: bool) -> String {
         .duration_ms
         .map(|value| format!(" ({value:.1} ms)"))
         .unwrap_or_default();
-    let fields = if event.fields.is_empty() {
+    let detail = event
+        .detail
+        .as_ref()
+        .map(|value| format!(": {value}"))
+        .unwrap_or_default();
+    // The detail already says what the redacted error field stands for.
+    let mut shown = event.fields.clone();
+    if event.detail.is_some() {
+        shown.remove("error");
+    }
+    let fields = if shown.is_empty() {
         String::new()
     } else {
-        format!(
-            " {}",
-            serde_json::to_string(&event.fields).unwrap_or_default()
-        )
+        format!(" {}", serde_json::to_string(&shown).unwrap_or_default())
     };
     let plain = format!(
-        "{} [{}] {operation}{message}{duration}{fields}",
+        "{} [{}] {operation}{message}{detail}{duration}{fields}",
         event.level.to_ascii_uppercase(),
         event.target
     );
@@ -124,6 +131,7 @@ fn file_warning() -> DiagnosticEvent {
         fields: BTreeMap::new(),
         spans: Vec::new(),
         duration_ms: None,
+        detail: None,
     }
 }
 
@@ -356,6 +364,7 @@ impl Writer {
                 fields: BTreeMap::from([("droppedEvents".to_owned(), json!(dropped))]),
                 spans: Vec::new(),
                 duration_ms: None,
+                detail: None,
             });
             self.reported_drops = dropped;
         }
@@ -424,6 +433,7 @@ mod tests {
             fields: BTreeMap::from([("durationMs".to_owned(), json!(4.2))]),
             spans: Vec::new(),
             duration_ms: None,
+            detail: None,
         }
     }
 
@@ -514,7 +524,7 @@ mod tests {
         let file = Memory::default();
         let sink = Arc::new(
             Sink::start(
-                Box::new(console),
+                Box::new(console.clone()),
                 Some(Box::new(file.clone())),
                 2,
                 1,
@@ -545,16 +555,19 @@ mod tests {
         assert_eq!(events[1]["fields"]["note_id"], "[redacted]");
         assert!(events[1]["durationMs"].as_f64().unwrap() >= 0.0);
         assert!(!file.text().contains("private message"));
+        // Only warnings and errors say more on the console than the file holds.
+        assert!(!console.text().contains("private message"));
         sink.shutdown().unwrap();
     }
 
     #[test]
     fn error_only_capture_retains_parent_context_and_only_admits_fixed_messages() {
         use tracing_subscriber::prelude::*;
+        let console = Memory::default();
         let file = Memory::default();
         let sink = Arc::new(
             Sink::start(
-                Box::new(Memory::default()),
+                Box::new(console.clone()),
                 Some(Box::new(file.clone())),
                 4,
                 4,
@@ -575,14 +588,25 @@ mod tests {
             let _child = tracing::debug_span!("export.job", export_seq = 22_u64).entered();
             tracing::error!(target: "bluink.export", event = "export_failed", "Export generation failed");
             tracing::error!(target: "bluink.export", "private content {}", "do not publish");
+            tracing::error!(target: "bluink.history", event = "checkpoint_failed",
+                error = %"disk\u{1b}[31m full\nat private-path", "Checkpoint failed");
         });
         sink.shutdown().unwrap();
+        // The console says what went wrong, on one line a terminal can show.
+        let shown = console.text();
+        assert!(shown.contains(": private content do not publish"));
+        assert!(shown.contains(": Checkpoint failed: disk [31m full at private-path"));
+        assert!(!shown.contains("[redacted]"));
+        assert_eq!(shown.lines().count(), 3);
         let events: Vec<Value> = file
             .text()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2]["fields"]["error"], "[redacted]");
+        assert!(events[2].get("message").is_none() && events[2].get("detail").is_none());
+        assert!(!file.text().contains("private-path") && !file.text().contains("disk"));
         assert_eq!(events[0]["message"], "Export generation failed");
         assert_eq!(events[0]["fields"]["request_seq"], 17);
         assert_eq!(events[0]["fields"]["export_seq"], 22);

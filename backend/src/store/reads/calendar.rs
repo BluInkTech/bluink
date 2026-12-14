@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{analytics, collections::Scope};
-use crate::store::{Error, Result};
+use crate::store::{Error, Result, activity::COMPLETED_NOTE_DAYS};
 use crate::{
     domain::project::types::CalendarGranularity,
     records::{CalendarBucket, CalendarResults},
@@ -57,7 +57,9 @@ fn completed(
     values.push(Value::Text(end.to_owned()));
     Ok((
         format!(
-            "SELECT substr(day,1,{length}) AS bucket,count(*) FROM activity_daily WHERE tasks_completed>0 AND day>=?{begin} AND day<=?{} {filter} GROUP BY bucket ORDER BY bucket",
+            "SELECT substr(day,1,{length}) AS bucket,count(DISTINCT page_id)
+             FROM ({COMPLETED_NOTE_DAYS}) completed JOIN item i ON i.id=completed.page_id
+             WHERE i.type='page' AND day>=?{begin} AND day<=?{} {filter} GROUP BY bucket ORDER BY bucket",
             values.len()
         ),
         values,
@@ -74,34 +76,40 @@ fn instants(
     end: &str,
     length: usize,
 ) -> Result<CalendarResults> {
-    let timezone = scope.timezone;
+    let timezone = &scope.timezone;
     let day = |text: &str| {
-        chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        jiff::civil::Date::strptime("%Y-%m-%d", text)
             .map_err(|error| Error::Invalid(error.to_string()))
     };
     let after = day(end)?
-        .succ_opt()
-        .ok_or_else(|| Error::Invalid("Date range is out of bounds.".into()))?;
+        .tomorrow()
+        .map_err(|_| Error::Invalid("Date range is out of bounds.".into()))?;
     let (filter, mut values) = selection(tx, scope)?;
     values.push(Value::Integer(crate::store::query::day_start(
         timezone,
         day(start)?,
-    )));
+    )?));
     let lower = values.len();
     values.push(Value::Integer(crate::store::query::day_start(
         timezone, after,
-    )));
+    )?));
+    // The header index holds both instants, so the scan never reads the item
+    // rows, whose JSON header comes first: a tenth of the pages for every item.
     let sql = format!(
-        "SELECT i.{column} FROM item i WHERE {filter} AND i.{column}>=?{lower} AND i.{column}<?{}",
+        "SELECT i.{column} FROM item i INDEXED BY item_query_header
+         WHERE {filter} AND i.{column}>=?{lower} AND i.{column}<?{}",
         values.len()
     );
     let mut counts = std::collections::BTreeMap::<String, u64>::new();
     let mut statement = tx.prepare(&sql)?;
     let mut rows = statement.query(params_from_iter(values.iter()))?;
     while let Some(row) = rows.next()? {
-        let instant = chrono::DateTime::from_timestamp_millis(row.get(0)?)
-            .ok_or_else(|| Error::Invalid("Stored instant is out of range.".into()))?;
-        let mut bucket = instant.with_timezone(&timezone).date_naive().to_string();
+        let instant = jiff::Timestamp::from_millisecond(row.get(0)?)
+            .map_err(|_| Error::Invalid("Stored instant is out of range.".into()))?;
+        let mut bucket = instant
+            .to_zoned_datetime(timezone.clone())
+            .date()
+            .to_string();
         bucket.truncate(length);
         *counts.entry(bucket).or_default() += 1;
     }
@@ -112,9 +120,11 @@ fn instants(
     Ok(CalendarResults { buckets })
 }
 
+/// With no query the calendar counts every active note, as All notes shows them;
+/// tags, dashboards and the other records have dates too but are not notes.
 fn selection(tx: &Transaction<'_>, scope: &Scope<'_>) -> Result<(String, Vec<Value>)> {
     Ok(scope.selected(tx)?.map_or_else(
-        || ("i.type<>'conflict'".into(), Vec::new()),
+        || ("i.type='page' AND i.state='active'".into(), Vec::new()),
         |(sql, params)| (format!("i.id IN ({sql})"), params),
     ))
 }

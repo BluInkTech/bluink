@@ -22,7 +22,6 @@ pub(crate) struct EmptyRequest {}
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct QueryTasksRequest {
     query: Option<QueryDocument>,
-    pin_scope_id: Option<String>,
     note_id: Option<String>,
     /// Conditions on the tasks themselves, applied after the page scope.
     task_query: Option<QueryDocument>,
@@ -38,7 +37,6 @@ pub(crate) struct QueryTasksRequest {
 pub(crate) struct QueryPassagesRequest {
     label: String,
     query: Option<QueryDocument>,
-    pin_scope_id: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
 }
@@ -53,14 +51,6 @@ pub(crate) struct CalendarRequest {
     start_date: String,
     end_date: String,
     granularity: CalendarGranularity,
-    pin_scope_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(optional_fields = nullable))]
-pub(crate) struct ListFacetsRequest {
-    kind: Option<FacetKind>,
 }
 
 #[derive(Deserialize)]
@@ -69,13 +59,19 @@ pub(crate) struct ListFacetsRequest {
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct FacetCountsRequest {
     kind: FacetKind,
+    /// The chosen labels by key, or the chosen tags by ID; fields are only
+    /// counted, by key.
     keys: Option<Vec<String>>,
     source_type: Option<String>,
+    /// Counts only the active pages matching it, such as a smart folder's
+    /// rules, and carrying the chosen keys when both are given.
+    query: Option<QueryDocument>,
 }
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct FacetCount {
+    /// A label's key, a tag's ID or a field's key.
     key: String,
     count: usize,
 }
@@ -104,7 +100,6 @@ impl Application {
                     tx,
                     &reads::collections::Scope {
                         document: request.query.as_ref(),
-                        pin_scope_id: request.pin_scope_id.as_deref(),
                         timezone: reads::timezone(tx)?,
                         limit: request.limit.unwrap_or(50),
                         offset: request.offset.unwrap_or(0),
@@ -127,7 +122,6 @@ impl Application {
                     tx,
                     &reads::collections::Scope {
                         document: request.query.as_ref(),
-                        pin_scope_id: request.pin_scope_id.as_deref(),
                         timezone: reads::timezone(tx)?,
                         limit: request.limit.unwrap_or(50),
                         offset: request.offset.unwrap_or(0),
@@ -145,7 +139,6 @@ impl Application {
                     tx,
                     &reads::collections::Scope {
                         document: request.query.as_ref(),
-                        pin_scope_id: request.pin_scope_id.as_deref(),
                         timezone: reads::timezone(tx)?,
                         limit: 1,
                         offset: 0,
@@ -164,25 +157,65 @@ impl Application {
             .read(reads::catalogue::metadata_fields)
             .map_err(Into::into)
     }
-    pub(crate) fn list_facets(
-        &self,
-        request: ListFacetsRequest,
-    ) -> Result<Vec<catalogue::FacetEntry>> {
+    pub(crate) fn list_facets(&self, _request: EmptyRequest) -> Result<Vec<catalogue::FacetEntry>> {
         let _operation = self.begin_operation()?;
-        self.database()?
-            .list_facets(request.kind)
-            .map_err(Into::into)
+        self.database()?.list_facets().map_err(Into::into)
+    }
+    pub(crate) fn list_tags(&self, _request: EmptyRequest) -> Result<Vec<catalogue::TagEntry>> {
+        let _operation = self.begin_operation()?;
+        self.database()?.list_tags().map_err(Into::into)
     }
     pub(crate) fn facet_counts(&self, request: FacetCountsRequest) -> Result<Vec<FacetCount>> {
         let _operation = self.begin_operation()?;
         let keys = request.keys.unwrap_or_default();
-        self.database()?
+        let store = self.database()?;
+        // A scope counts only active pages, so empty rules, such as All notes',
+        // scope nothing more than `sourceType: page`, whose counts are cached.
+        // Each change makes an open explorer recount All notes, which would
+        // otherwise read every page's tags each time.
+        let (source_type, scope) = match request.query {
+            Some(query)
+                if query.version == 1
+                    && query.clauses.is_empty()
+                    && matches!(request.source_type.as_deref(), None | Some("page")) =>
+            {
+                (Some("page".to_owned()), None)
+            }
+            query => (request.source_type, query),
+        };
+        if keys.is_empty()
+            && source_type.as_deref() == Some("page")
+            && scope.is_none()
+            && request.kind != FacetKind::Field
+        {
+            // The cached catalogues already hold these counts.
+            let counts: Vec<(String, usize)> = match request.kind {
+                FacetKind::Label => store
+                    .list_facets()?
+                    .into_iter()
+                    .map(|facet| (facet.key, facet.usage_count))
+                    .collect(),
+                FacetKind::Tag => store
+                    .list_tags()?
+                    .into_iter()
+                    .map(|tag| (tag.id, tag.usage_count))
+                    .collect(),
+                FacetKind::Field => unreachable!("fields have no cached counts"),
+            };
+            return Ok(counts
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(key, count)| FacetCount { key, count })
+                .collect());
+        }
+        store
             .read(|tx| {
                 Ok(query::facet_counts(
                     tx,
-                    request.kind.as_str(),
+                    request.kind,
                     &keys,
-                    request.source_type.as_deref(),
+                    source_type.as_deref(),
+                    scope.as_ref(),
                 )?
                 .into_iter()
                 .map(|value| FacetCount {

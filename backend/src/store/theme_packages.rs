@@ -211,7 +211,7 @@ pub(crate) fn guard_deleted_records(
 }
 
 fn require_unused(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    let used:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM item i JOIN body b ON b.id=i.body_id WHERE i.type='publication' AND json_extract(b.content_json,'$.themeId')=?1)",[id],|row|row.get(0))?;
+    let used:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM item i JOIN item_body b ON b.item_id=i.id WHERE i.type='publication' AND json_extract(b.content_json,'$.themeId')=?1)",[id],|row|row.get(0))?;
     if used {
         return Err(Error::Invalid(
             "This theme is used by saved or archived publications and cannot be deleted.".into(),

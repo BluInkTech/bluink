@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2023–2026 BluInk
 
-//! Small current headers and exact immutable revision references.
+//! Small current headers beside whole current content. Old versions live in
+//! Git; each revision keeps only the digests a stale editor base is checked against.
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
@@ -17,28 +18,28 @@ pub(crate) enum ExpectedRevision<'a> {
 pub(crate) struct PreparedItem {
     header: Value,
     body: body::PreparedBody,
-    memberships: Value,
     named: Option<(String, String)>,
 }
 
 impl PreparedItem {
     /// Validate once at ingress and prepare immutable bytes outside the writer.
     pub(crate) fn new(value: &Value) -> Result<Self> {
-        let id = text(value, "id")?;
-        validate_item(value, id).map_err(Error::Invalid)?;
-        let mut header = value.clone();
+        validate_item(value, text(value, "id")?).map_err(Error::Invalid)?;
+        Self::from_validated(value.clone())
+    }
+
+    pub(super) fn from_owned(value: Value) -> Result<Self> {
+        validate_item(&value, text(&value, "id")?).map_err(Error::Invalid)?;
+        Self::from_validated(value)
+    }
+
+    fn from_validated(mut header: Value) -> Result<Self> {
         let fields = header
             .as_object_mut()
             .ok_or_else(|| Error::Invalid("Item must be an object.".to_owned()))?;
         let content = fields
             .remove("content")
             .ok_or_else(|| Error::Invalid("Item has no content.".to_owned()))?;
-        let mut memberships = json!({});
-        for key in ["tags", "pins"] {
-            if let Some(value) = fields.remove(key) {
-                memberships[key] = value;
-            }
-        }
         let kind = text(&header["meta"], "type")?;
         let named = if named_items::is_named(kind) {
             Some((kind.to_owned(), text(&content, "key")?.to_owned()))
@@ -48,7 +49,6 @@ impl PreparedItem {
         Ok(Self {
             header,
             body: body::PreparedBody::new(&content)?,
-            memberships,
             named,
         })
     }
@@ -60,27 +60,19 @@ impl PreparedItem {
         expected: ExpectedRevision<'_>,
     ) -> Result<i64> {
         let existing = read_header(transaction, text(&self.header, "id")?)?;
-        let memberships = existing
-            .as_ref()
-            .map(|header| memberships(transaction, header.id))
-            .transpose()?;
-        self.install_over(
-            transaction,
-            expected,
-            existing.as_ref().zip(memberships.as_ref()),
-        )
+        self.install_over(transaction, expected, existing.as_ref())
     }
 
-    /// `existing` is the current header and memberships, already read in this
-    /// transaction by a caller that needs them for its own checks.
+    /// `existing` is the current header, already read in this transaction by
+    /// a caller that needs it for its own checks.
     pub(crate) fn install_over(
         &self,
         transaction: &Transaction<'_>,
         expected: ExpectedRevision<'_>,
-        existing: Option<(&Header, &Value)>,
+        existing: Option<&Header>,
     ) -> Result<i64> {
         let uuid = text(&self.header, "id")?;
-        check_revision(existing.map(|(header, _)| header), expected)?;
+        check_revision(existing, expected)?;
         let id = identity(
             transaction,
             uuid,
@@ -88,16 +80,9 @@ impl PreparedItem {
                 .as_ref()
                 .map(|(kind, key)| (kind.as_str(), key.as_str())),
         )?;
-        if let Some((header, memberships)) = existing {
-            preserve(transaction, header, memberships)?;
-        }
-        let body = self
-            .body
-            .install_over(transaction, existing.map(|(header, _)| header.body))?;
-        install_header(transaction, id, &self.header, body)?;
-        if existing.map(|(_, memberships)| memberships) != Some(&self.memberships) {
-            replace_memberships(transaction, id, &self.memberships)?;
-        }
+        install_header(transaction, id, &self.header)?;
+        self.body.install(transaction, id)?;
+        record_revision(transaction, id, &self.header, &self.body.sha256)?;
         Ok(id)
     }
 }
@@ -105,7 +90,6 @@ impl PreparedItem {
 pub(crate) struct Header {
     pub(crate) id: i64,
     pub(crate) value: Value,
-    pub(crate) body: i64,
 }
 
 #[cfg(test)]
@@ -116,17 +100,14 @@ pub(crate) fn edit_metadata(
     patch: &serde_json::Map<String, Value>,
 ) -> Result<Header> {
     let previous = read_header(transaction, uuid)?.ok_or(Error::NotFound)?;
-    let memberships = memberships(transaction, previous.id)?;
-    edit_metadata_from(transaction, &previous, &memberships, expected, patch)
+    edit_metadata_from(transaction, &previous, expected, patch)
 }
 
-/// A metadata edit validates and retains only the small header, never its body.
-/// `previous` and `memberships` are the current rows the caller read in this
-/// transaction.
+/// A metadata edit validates and writes only the small header, never its body.
+/// `previous` is the current row the caller read in this transaction.
 pub(crate) fn edit_metadata_from(
     transaction: &Transaction<'_>,
     previous: &Header,
-    memberships: &Value,
     expected: &str,
     patch: &serde_json::Map<String, Value>,
 ) -> Result<Header> {
@@ -156,17 +137,16 @@ pub(crate) fn edit_metadata_from(
         metadata.get("state").cloned().unwrap_or(Value::Null),
     )?;
     crate::domain::project::item::validate_metadata(&metadata, uuid).map_err(Error::Invalid)?;
-    preserve(transaction, previous, memberships)?;
     let mut header = Header {
         id: previous.id,
         value: previous.value.clone(),
-        body: previous.body,
     };
     header.value["meta"] = Value::Object(metadata);
     header.value["revision"] = json!(uuid::Uuid::now_v7().to_string());
-    header.value["modifiedAt"] =
-        json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
-    install_header(transaction, header.id, &header.value, header.body)?;
+    header.value["modifiedAt"] = json!(crate::time::format_millis(jiff::Timestamp::now()));
+    install_header(transaction, header.id, &header.value)?;
+    let content = body::read_sha256(transaction, header.id)?;
+    record_revision(transaction, header.id, &header.value, &content)?;
     Ok(header)
 }
 
@@ -182,23 +162,15 @@ pub(crate) fn owned_asset_paths(transaction: &Transaction<'_>, id: i64) -> Resul
 
 pub(crate) fn read_header(transaction: &Transaction<'_>, uuid: &str) -> Result<Option<Header>> {
     let row = transaction
-        .query_row(
-            "SELECT id,header_json,body_id FROM item WHERE uuid = ?1",
-            [uuid],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
+        .prepare_cached("SELECT id,header_json FROM item WHERE uuid = ?1")?
+        .query_row([uuid], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
         .optional()?;
-    row.map(|(id, value, body)| {
+    row.map(|(id, value)| {
         Ok(Header {
             id,
             value: serde_json::from_str(&value)?,
-            body,
         })
     })
     .transpose()
@@ -210,83 +182,48 @@ pub(crate) fn read(
     with_content: bool,
 ) -> Result<Option<Value>> {
     read_header(transaction, uuid)?
-        .map(|header| {
-            let memberships = memberships(transaction, header.id)?;
-            assemble(
-                transaction,
-                header.value,
-                header.body,
-                &memberships,
-                with_content,
-            )
-        })
+        .map(|header| assemble(transaction, header.value, header.id, with_content))
         .transpose()
-}
-
-pub(crate) fn read_revision(
-    transaction: &Transaction<'_>,
-    uuid: &str,
-    revision: &str,
-) -> Result<Option<Value>> {
-    if let Some(current) = read_header(transaction, uuid)?
-        && current.value["revision"].as_str() == Some(revision)
-    {
-        let memberships = memberships(transaction, current.id)?;
-        return assemble(transaction, current.value, current.body, &memberships, true).map(Some);
-    }
-    let row = transaction.query_row(
-        "SELECT r.header_json,r.body_id,r.memberships_json FROM revision r JOIN entity e ON e.id=r.item_id
-         WHERE e.uuid=?1 AND r.revision_uuid=?2", params![uuid,revision], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?)),
-    ).optional()?;
-    row.map(|(header, body, memberships)| {
-        assemble(
-            transaction,
-            serde_json::from_str(&header)?,
-            body,
-            &serde_json::from_str(&memberships)?,
-            true,
-        )
-    })
-    .transpose()
 }
 
 pub(super) fn assemble(
     transaction: &Transaction<'_>,
     mut header: Value,
-    body_id: i64,
-    memberships: &Value,
+    item: i64,
     with_content: bool,
 ) -> Result<Value> {
-    for key in ["tags", "pins"] {
-        if let Some(value) = memberships.get(key) {
-            header[key] = value.clone();
-        }
-    }
     if with_content {
-        header["content"] = body::read(transaction, body_id)?;
+        header["content"] = body::read(transaction, item)?;
     }
     Ok(header)
 }
 
+/// The local row for an item ID. A named item (a label, property or snippet)
+/// also records its key; anything else, tags included, has none, and SQLite's
+/// `UNIQUE(named_kind, named_key)` lets any number of such rows leave both NULL.
+/// Every item ID records its portable bucket, which groups its edge files.
 pub(crate) fn identity(
     transaction: &Transaction<'_>,
     uuid: &str,
     named: Option<(&str, &str)>,
 ) -> Result<i64> {
     let (kind, key) = named.map_or((None, None), |(kind, key)| (Some(kind), Some(key)));
-    transaction.execute("INSERT INTO entity(uuid,named_kind,named_key) VALUES (?1,?2,?3) ON CONFLICT(uuid) DO NOTHING", params![uuid,kind,key])?;
+    let bucket = crate::domain::project::identity::ItemId::try_from(uuid)
+        .ok()
+        .map(|id| id.bucket());
+    transaction
+        .prepare_cached("INSERT INTO entity(uuid,named_kind,named_key,bucket) VALUES (?1,?2,?3,?4) ON CONFLICT(uuid) DO NOTHING")?
+        .execute(params![uuid, kind, key, bucket])?;
     if let Some((kind, key)) = named {
-        transaction.execute(
-            "UPDATE entity SET named_kind=?2,named_key=?3 WHERE uuid=?1 AND named_kind IS NULL",
-            params![uuid, kind, key],
-        )?;
+        transaction
+            .prepare_cached(
+                "UPDATE entity SET named_kind=?2,named_key=?3 WHERE uuid=?1 AND named_kind IS NULL",
+            )?
+            .execute(params![uuid, kind, key])?;
     }
     let (id, stored_kind, stored_key): (i64, Option<String>, Option<String>) = transaction
-        .query_row(
-            "SELECT id,named_kind,named_key FROM entity WHERE uuid=?1",
-            [uuid],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+        .prepare_cached("SELECT id,named_kind,named_key FROM entity WHERE uuid=?1")?
+        .query_row([uuid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     if named.is_some() && (stored_kind.as_deref() != kind || stored_key.as_deref() != key) {
         return Err(Error::Invalid("Named item identity changed.".to_owned()));
     }
@@ -309,31 +246,62 @@ pub(crate) fn check_revision(
     }
 }
 
-/// `memberships` must be the item's current relation set, as `memberships` reads it.
-pub(crate) fn preserve(
-    transaction: &Transaction<'_>,
-    header: &Header,
-    memberships: &Value,
-) -> Result<()> {
-    transaction.execute(
-        "INSERT INTO revision(item_id,revision_uuid,header_json,body_id,memberships_json,superseded_ms) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![header.id,text(&header.value,"revision")?,serde_json::to_string(&header.value)?,header.body,serde_json::to_string(memberships)?,chrono::Utc::now().timestamp_millis()],
-    )?;
-    Ok(())
+/// The digests of what a revision's editor holds: metadata and content. Tags
+/// are edges beside the item, not part of its revision.
+pub(crate) fn header_sha256(meta: &Value) -> Result<String> {
+    body::sha256(&json!({ "meta": meta }))
 }
 
-pub(crate) fn install_header(
+/// Record the digests of the revision just installed for `id`.
+pub(crate) fn record_revision(
     transaction: &Transaction<'_>,
     id: i64,
     header: &Value,
-    body: i64,
+    content_sha256: &str,
 ) -> Result<()> {
+    transaction
+        .prepare_cached(
+            "INSERT OR REPLACE INTO revision_hash(item_id,revision_uuid,header_sha256,content_sha256,recorded_ms)
+             VALUES (?1,?2,?3,?4,?5)",
+        )?
+        .execute(params![
+            id,
+            text(header, "revision")?,
+            header_sha256(&header["meta"])?,
+            content_sha256,
+            crate::time::epoch_millis(jiff::Timestamp::now())
+        ])?;
+    Ok(())
+}
+
+/// Whether `base` (metadata and content) is exactly what revision
+/// `revision` of item `id` held. False when that revision's digests expired.
+pub(crate) fn base_matches(
+    transaction: &Transaction<'_>,
+    id: i64,
+    revision: &str,
+    base: &Value,
+) -> Result<bool> {
+    let recorded: Option<(String, String)> = transaction
+        .prepare_cached(
+            "SELECT header_sha256,content_sha256 FROM revision_hash WHERE item_id=?1 AND revision_uuid=?2",
+        )?
+        .query_row(params![id, revision], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((header, content)) = recorded else {
+        return Ok(false);
+    };
+    Ok(header == header_sha256(&base["meta"])? && content == body::sha256(&base["content"])?)
+}
+
+pub(crate) fn install_header(transaction: &Transaction<'_>, id: i64, header: &Value) -> Result<()> {
     let (title, created, modified) = header_keys(header)?;
-    transaction.execute(
-        "INSERT INTO item(id,header_json,body_id,title_sort,created_ms,modified_ms) VALUES (?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(id) DO UPDATE SET header_json=excluded.header_json,body_id=excluded.body_id,title_sort=excluded.title_sort,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms",
-        params![id,serde_json::to_string(header)?,body,title,created,modified],
-    )?;
+    transaction
+        .prepare_cached(
+            "INSERT INTO item(id,header_json,title_sort,created_ms,modified_ms) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET header_json=excluded.header_json,title_sort=excluded.title_sort,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms",
+        )?
+        .execute(params![id, serde_json::to_string(header)?, title, created, modified])?;
     Ok(())
 }
 
@@ -346,56 +314,8 @@ pub(super) fn header_keys(header: &Value) -> Result<(String, i64, i64)> {
     ))
 }
 
-pub(super) fn memberships(transaction: &Transaction<'_>, id: i64) -> Result<Value> {
-    let mut result = json!({});
-    for (kind, key, column) in [("tag", "tags", "named_key"), ("pin", "pins", "uuid")] {
-        // Identifiers are closed compile-time choices; user input is always bound.
-        let mut statement = transaction.prepare_cached(&format!("SELECT e.{column} FROM relation r JOIN entity e ON e.id=r.target_id WHERE r.source_id=?1 AND r.kind=?2 ORDER BY e.{column}"))?;
-        let values: Vec<String> = statement
-            .query_map(params![id, kind], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if !values.is_empty() {
-            result[key] = serde_json::to_value(values)?;
-        }
-    }
-    Ok(result)
-}
-
-pub(super) fn replace_memberships(
-    transaction: &Transaction<'_>,
-    id: i64,
-    memberships: &Value,
-) -> Result<()> {
-    transaction.execute(
-        "DELETE FROM relation WHERE source_id=?1 AND kind IN ('tag','pin')",
-        [id],
-    )?;
-    for (kind, key) in [("tag", "tags"), ("pin", "pins")] {
-        if let Some(values) = memberships.get(key).and_then(Value::as_array) {
-            for value in values {
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| Error::Invalid("Invalid authored membership.".to_owned()))?;
-                let target = if kind == "tag" {
-                    identity(
-                        transaction,
-                        &named_items::id(kind, value),
-                        Some((kind, value)),
-                    )?
-                } else {
-                    identity(transaction, value, None)?
-                };
-                transaction.execute("INSERT INTO relation(source_id,kind,target_id) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",params![id,kind,target])?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn instant(value: &Value, key: &str) -> Result<i64> {
-    chrono::DateTime::parse_from_rfc3339(text(value, key)?)
-        .map(|instant| instant.timestamp_millis())
-        .map_err(|error| Error::Invalid(error.to_string()))
+    crate::time::parse_instant_millis(text(value, key)?).map_err(Error::Invalid)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {

@@ -36,9 +36,6 @@ pub(crate) struct CreateItemRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     tags: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pins: Option<Vec<String>>,
 }
 
 impl CreateItemRequest {
@@ -47,7 +44,6 @@ impl CreateItemRequest {
             meta,
             content,
             tags: None,
-            pins: None,
         }
     }
 }
@@ -56,7 +52,10 @@ fn empty_content() -> Value {
     json!({})
 }
 
+/// Replaces an item's metadata and content. Its tags are edges beside it,
+/// changed with `set_item_tags`.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct UpdateItemRequest {
@@ -73,12 +72,6 @@ pub(crate) struct UpdateItemRequest {
         ts(as = "std::collections::BTreeMap<String, crate::domain::project::types::OpaqueJson>")
     )]
     content: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    tags: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pins: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -97,13 +90,23 @@ pub(crate) struct UpdateItemMetaRequest {
     options: ReadOptions,
 }
 
+/// Replaces a note's or template's tags, which are edges beside it: the item
+/// keeps its revision.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub(crate) struct SetItemTagsRequest {
     id: String,
-    version: String,
     tags: Vec<String>,
+}
+
+/// The item's tags after `set_item_tags`, by tag ID, sorted.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct SetItemTagsResult {
+    pub(crate) id: String,
+    pub(crate) tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -113,37 +116,6 @@ pub(crate) struct SetItemTagsRequest {
 pub(crate) struct MutateNoteTaskRequest {
     note_id: String,
     change: crate::domain::project::types::TaskChange,
-}
-
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, ts(optional_fields = nullable))]
-pub(crate) struct SetNotePinRequest {
-    note_id: String,
-    version: String,
-    pinned: bool,
-    scope_id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub(crate) struct PinResult {
-    pinned: bool,
-    version: String,
-}
-
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(optional_fields = nullable))]
-pub(crate) struct DeleteItemRequest {
-    id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub(crate) struct DeleteResult {
-    deleted: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -158,23 +130,35 @@ pub(crate) struct CreateWritingGoalRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     total_word_target: Option<u64>,
+    /// The smart folder a `folder` goal counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    view_id: Option<String>,
+    folder_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     title: Option<String>,
 }
 
-/// A workspace setup file and the name the person chose for its workspace.
-/// The setup's shape belongs to the browser's gallery; Rust checks it when
-/// it creates the workspace.
+/// A setup file and the name the person chose for its smart folder, or for
+/// its dashboard when the setup makes no folder. The setup's shape belongs
+/// to the browser's gallery; Rust checks it when it creates the records.
 #[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct CreateWorkspaceFromSetupRequest {
+pub(crate) struct CreateFromSetupRequest {
     setup: crate::domain::project::types::OpaqueJson,
     title: String,
+}
+
+/// What a setup made: its smart folder, when it has one, and its dashboard,
+/// inside that folder or else All notes.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct SetupCreated {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    folder: Option<super::folders::SmartFolderRecord>,
+    dashboard: super::dashboards::DashboardRecord,
 }
 
 impl Application {
@@ -186,27 +170,12 @@ impl Application {
         Ok(canonical_item(result["item"].take(), with_content)?)
     }
 
-    pub(crate) fn create_item(&self, mut request: CreateItemRequest) -> Result<PublicItem> {
+    pub(crate) fn create_item(&self, request: CreateItemRequest) -> Result<PublicItem> {
         let _operation = self.begin_operation()?;
         if request.meta.get("type").and_then(Value::as_str) == Some("goal") {
             return Err(invalid_request(
                 "Create writing goals with create_writing_goal.",
             ));
-        }
-        if request.meta.get("type").and_then(Value::as_str) == Some("workspace") {
-            let provided = request
-                .content
-                .as_object()
-                .ok_or_else(|| invalid_request("Workspace content must be an object."))?;
-            let mut content = crate::store::commands::with_authoring_values(|values| {
-                crate::domain::project::workspace::instantiate(&self.workspace_template, values)
-            })
-            .map_err(internal_message)?;
-            content
-                .as_object_mut()
-                .ok_or_else(|| internal_message("Invalid workspace template."))?
-                .extend(provided.clone());
-            request.content = content;
         }
         Ok(canonical_item(
             crate::store::commands::write(
@@ -219,23 +188,30 @@ impl Application {
         )?)
     }
 
-    /// Creates a workspace with a setup's properties, tags and templates in
-    /// one write, then refreshes the fields and tags queries offer.
+    /// Creates a setup's dashboard, and its smart folder when it has one,
+    /// with its properties, tags, templates and pages in one write.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "RPC dispatch owns its decoded request."
     )]
-    pub(crate) fn create_workspace_from_setup(
+    pub(crate) fn create_from_setup(
         &self,
-        request: CreateWorkspaceFromSetupRequest,
-    ) -> Result<PublicItem> {
+        request: CreateFromSetupRequest,
+    ) -> Result<SetupCreated> {
         let _operation = self.begin_operation()?;
-        let mut result = super::setups::create_workspace_from_setup(
-            self.database()?.as_ref(),
-            &request.setup.0,
-            &request.title,
-        )?;
-        Ok(canonical_item(result["item"].take(), true)?)
+        let store = self.database()?;
+        let result =
+            super::setups::create_from_setup(store.as_ref(), &request.setup.0, &request.title)?;
+        let dashboard = result["dashboard"]["id"]
+            .as_str()
+            .ok_or_else(|| internal_message("The setup made no dashboard."))?;
+        Ok(SetupCreated {
+            folder: result["folder"]["id"]
+                .as_str()
+                .map(|id| super::folders::read_folder_record(&store, id))
+                .transpose()?,
+            dashboard: super::dashboards::read_dashboard_record(&store, dashboard)?,
+        })
     }
 
     pub(crate) fn update_item(&self, request: UpdateItemRequest) -> Result<PublicItem> {
@@ -264,18 +240,17 @@ impl Application {
             request.options.content == Some(true),
         )?)
     }
-    pub(crate) fn set_item_tags(&self, request: SetItemTagsRequest) -> Result<PublicItem> {
+    pub(crate) fn set_item_tags(&self, request: SetItemTagsRequest) -> Result<SetItemTagsResult> {
         let _operation = self.begin_operation()?;
-        Ok(canonical_item(
-            crate::store::commands::memberships(
-                self.database()?.as_ref(),
-                &request.id,
-                &request.version,
-                crate::store::commands::MembershipChange::Tags(request.tags),
-                true,
-            )?,
-            true,
-        )?)
+        let tags = crate::store::edges::set_item_tags(
+            self.database()?.as_ref(),
+            &request.id,
+            request.tags,
+        )?;
+        Ok(SetItemTagsResult {
+            id: request.id,
+            tags,
+        })
     }
     pub(crate) fn mutate_note_task(&self, request: MutateNoteTaskRequest) -> Result<PublicItem> {
         let _operation = self.begin_operation()?;
@@ -289,42 +264,6 @@ impl Application {
             true,
         )
     }
-    pub(crate) fn set_note_pin(&self, request: SetNotePinRequest) -> Result<PinResult> {
-        let _operation = self.begin_operation()?;
-        let item = canonical_item(
-            crate::store::commands::memberships(
-                self.database()?.as_ref(),
-                &request.note_id,
-                &request.version,
-                crate::store::commands::MembershipChange::Pin {
-                    scope: request.scope_id,
-                    pinned: request.pinned,
-                },
-                false,
-            )?,
-            false,
-        )?;
-        Ok(PinResult {
-            pinned: request.pinned,
-            version: item.version,
-        })
-    }
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "The service consumes its decoded request or owned work at the application boundary."
-    )]
-    pub(crate) fn delete_item(&self, request: DeleteItemRequest) -> Result<DeleteResult> {
-        let _operation = self.begin_operation()?;
-        crate::store::commands::metadata(
-            self.database()?.as_ref(),
-            &request.id,
-            None,
-            serde_json::Map::from_iter([("state".to_owned(), json!("archived"))]),
-            false,
-        )?;
-        Ok(DeleteResult { deleted: true })
-    }
-
     pub(crate) fn create_writing_goal(
         &self,
         request: CreateWritingGoalRequest,
@@ -413,7 +352,7 @@ pub(crate) fn mutate_note_task(
     let revision = change["revision"]
         .as_str()
         .ok_or_else(|| MutationError::Validation("A task revision is required.".into()))?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = crate::time::format_millis(jiff::Timestamp::now());
     mutate_existing_item(store, id, Some(revision), activity_date, |previous| {
         task::change_task(note_id, change, previous, &now).map_err(MutationError::Validation)
     })
@@ -424,8 +363,8 @@ pub(crate) fn create_writing_goal(
     request: &Value,
     activity_date: &str,
 ) -> std::result::Result<Value, MutationError> {
-    let view = if request["scope"] == "view" {
-        request["viewId"]
+    let folder = if request["scope"] == "folder" {
+        request["folderId"]
             .as_str()
             .map(|id| store.read(|tx| crate::store::item::read(tx, id, true)))
             .transpose()?
@@ -433,30 +372,39 @@ pub(crate) fn create_writing_goal(
     } else {
         None
     };
-    let input = crate::domain::project::goal::prepare_writing_goal(request, view.as_ref())
+    let input = crate::domain::project::goal::prepare_writing_goal(request, folder.as_ref())
         .map_err(MutationError::Validation)?;
-    if input["content"]["scope"] == "view" {
+    if input["content"]["scope"] == "folder" {
         let query = serde_json::from_value(input["content"]["query"].clone())?;
-        let scoped = crate::domain::project::query::QueryDocument::active_pages()
-            .compose(&query)
-            .map_err(|errors| MutationError::Validation(errors[0].message.clone()))?;
+        let scoped = crate::domain::project::folders::notes_query(&query)
+            .map_err(MutationError::Validation)?;
         store.read(|tx| {
             let timezone = crate::store::reads::timezone(tx)?;
-            crate::store::query::compile(tx, &scoped, None, timezone).map(drop)
+            crate::store::query::compile_filter(tx, &scoped, timezone, 0).map(drop)
         })?;
     }
     write_item_input_typed(store, input, None, activity_date)
 }
 
+pub(crate) fn stage_image(
+    root: &std::path::Path,
+    id: &str,
+    extension: &str,
+    data: &[u8],
+) -> std::result::Result<String, MutationError> {
+    crate::store::assets::stage_image(root, id, extension, data).map_err(|error| match error {
+        crate::store::Error::Invalid(message) => MutationError::Validation(message),
+        crate::store::Error::NotFound => MutationError::NotFound(format!("Item {id} not found")),
+        other => MutationError::Database(other),
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn write_asset(
     root: &std::path::Path,
     id: &str,
     filename: &str,
     data: &[u8],
 ) -> std::result::Result<String, MutationError> {
-    crate::store::assets::upload(root, id, filename, data).map_err(|error| match error {
-        crate::store::Error::Invalid(message) => MutationError::Validation(message),
-        crate::store::Error::NotFound => MutationError::NotFound(format!("Item {id} not found")),
-        other => MutationError::Database(other),
-    })
+    crate::store::assets::upload(root, id, filename, data).map_err(MutationError::from)
 }

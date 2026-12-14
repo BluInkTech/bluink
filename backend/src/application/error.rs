@@ -11,6 +11,8 @@ pub(crate) enum ApplicationError {
     ShuttingDown,
     NotInitialized(&'static str),
     InvalidRequest(String),
+    /// What the request names doesn't exist there, such as a page in a checkpoint from before it.
+    NotFound(String),
     StaleDecision(String),
     InvalidQuery(Vec<crate::structured_query::document::ConditionDiagnostic>),
     Internal(anyhow::Error),
@@ -63,9 +65,9 @@ impl fmt::Display for ApplicationError {
             Self::ProjectBusy => output.write_str("The project is busy. Retry the same request."),
             Self::ShuttingDown => output.write_str("The application is shutting down."),
             Self::NotInitialized(message) => output.write_str(message),
-            Self::InvalidRequest(message) | Self::StaleDecision(message) => {
-                output.write_str(message)
-            }
+            Self::InvalidRequest(message)
+            | Self::NotFound(message)
+            | Self::StaleDecision(message) => output.write_str(message),
             Self::InvalidQuery(diagnostics) => output.write_str(
                 diagnostics
                     .first()

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! An incoming immutable tree is accepted with its complete SQL change and ref intent.
 use crate::{
+    domain::project::edge_files,
     store::{self, git, mutations::Delete, portable::PreparedDelta},
-    versioning::{Result, failure, lfs, repository},
+    versioning::{Result, failure},
 };
 use git2::{Oid, Repository};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::{Seek, Write};
 use std::sync::{Arc, atomic::AtomicBool};
 
 #[cfg(test)]
@@ -53,6 +53,7 @@ pub(in crate::versioning) fn prepare(
     let mut items = Vec::new();
     let mut deletes = Vec::new();
     let mut records = Vec::new();
+    let mut edges = Vec::new();
     let mut assets = Vec::new();
     for delta in diff.deltas() {
         let path = delta
@@ -99,22 +100,21 @@ pub(in crate::versioning) fn prepare(
                     expected,
                 });
             }
+        } else if let Some((_, bucket)) = edge_files::parse_path(&path) {
+            let value = after
+                .map(|oid| -> Result<_> {
+                    edge_files::decode(repo.find_blob(oid)?.content(), &bucket)
+                        .map_err(|error| failure(format!("{path}: {error}")))
+                })
+                .transpose()?;
+            edges.push((path, value));
         } else if super::validate_record_path(&path).is_ok() {
             records.push((path, json(repo, after)?));
         } else {
             let asset = after
                 .map(|oid| -> Result<_> {
                     let blob = repo.find_blob(oid)?;
-                    if repository::tracked(&path) == Some(repository::Kind::Binary) {
-                        let pointer = lfs::Pointer::parse(blob.content())?;
-                        let (oid, size) = pointer.identity();
-                        super::verify_asset(root, oid, size)
-                    } else {
-                        let mut file = tempfile::tempfile()?;
-                        file.write_all(blob.content())?;
-                        file.rewind()?;
-                        super::install_asset(root, &mut file)
-                    }
+                    super::install_asset_bytes(root, blob.content())
                 })
                 .transpose()?;
             assets.push((path, asset));
@@ -122,7 +122,7 @@ pub(in crate::versioning) fn prepare(
     }
     store::theme_packages::validate_delta(root, &records, &assets)
         .map_err(|error| failure(error.to_string()))?;
-    let delta = PreparedDelta::new(items, deletes, records, assets)
+    let delta = PreparedDelta::new(items, deletes, records, edges, assets)
         .map_err(|error| failure(error.to_string()))?;
     Ok(Prepared {
         delta,

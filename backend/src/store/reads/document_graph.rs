@@ -92,7 +92,7 @@ fn load_pages(
     level: usize,
 ) -> crate::store::Result<HashMap<String, LinkedPage>> {
     let mut statement=tx.prepare_cached("SELECT i.uuid,i.revision,i.title,json_extract(i.header_json,'$.meta'),p.page_links_json,p.export_facts_json,
-        (SELECT json_group_array(e.named_key ORDER BY e.named_key) FROM relation r JOIN entity e ON e.id=r.target_id WHERE r.source_id=i.id AND r.kind='tag')
+        (SELECT json_group_array(e.uuid ORDER BY e.uuid) FROM relation r JOIN entity e ON e.id=r.target_id WHERE r.source_id=i.id AND r.kind='tag')
         FROM json_each(?1) wanted JOIN item i ON i.uuid=wanted.value JOIN item_projection p ON p.item_id=i.id WHERE i.type='page' AND i.state='active'")?;
     let mut rows = statement.query([serde_json::to_string(ids)?])?;
     let mut result = HashMap::with_capacity(ids.len());

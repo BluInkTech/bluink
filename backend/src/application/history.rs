@@ -13,6 +13,18 @@ use crate::versioning::model::*;
     reason = "RPC dispatch consumes decoded requests at the application boundary."
 )]
 impl Application {
+    pub(crate) fn read_device_labels(&self, request: DeviceLabelsRequest) -> Result<DeviceLabels> {
+        let _operation = self.begin_operation()?;
+        self.history
+            .device_labels(&request)
+            .map_err(invalid_request)
+    }
+
+    pub(crate) fn name_device(&self, request: NameDeviceRequest) -> Result<DeviceLabels> {
+        let _operation = self.begin_operation()?;
+        self.history.name_device(&request).map_err(invalid_request)
+    }
+
     pub(crate) fn historical_asset(
         &self,
         commit: &str,
@@ -37,12 +49,16 @@ impl Application {
     }
     pub(crate) fn read_history_item(&self, request: HistoryItemRequest) -> Result<PublicItem> {
         let _operation = self.begin_operation()?;
-        Ok(canonical_item(
-            self.history
-                .historical_item(&request)
-                .map_err(invalid_request)?,
-            true,
-        )?)
+        let item = self
+            .history
+            .historical_item(&request)
+            .map_err(invalid_request)?
+            .ok_or_else(|| {
+                super::error::ApplicationError::NotFound(
+                    "This item is absent from that checkpoint.".to_owned(),
+                )
+            })?;
+        Ok(canonical_item(item, true)?)
     }
     pub(crate) fn create_named_version(
         &self,
