@@ -44,6 +44,18 @@ fn prepare(command: &mut Command, home: &Path) {
         .env("BLUINK_LOG_LEVEL", "error");
 }
 
+/// Bluink's data folder under `prepare`'s environment, as `AppData::locate`
+/// finds it on each platform.
+fn data_folder(home: &Path) -> PathBuf {
+    if cfg!(windows) {
+        home.join("d").join("Bluink")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Bluink")
+    } else {
+        home.join("d").join("bluink")
+    }
+}
+
 struct Run {
     code: i32,
     stdout: String,
@@ -329,7 +341,7 @@ fn first_run_creates_projects_only_where_asked() {
             missing.stderr
         );
     }
-    assert!(!home.join("d").join("Bluink").join("projects").exists());
+    assert!(!data_folder(home).join("projects").exists());
     // An explicit folder opens only an existing project.
     let documents = root.join("documents");
     std::fs::create_dir(&documents).unwrap();
@@ -415,7 +427,7 @@ fn first_run_creates_projects_only_where_asked() {
         unknown.stderr
     );
     // A damaged registry is reported, never replaced; folders still open.
-    let registry = home.join("d").join("Bluink").join("registry.json");
+    let registry = data_folder(home).join("registry.json");
     std::fs::write(&registry, "{").unwrap();
     let damaged = run(root, home, &["notes"]);
     assert!(damaged.stderr.contains("damaged"), "{}", damaged.stderr);
